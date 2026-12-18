@@ -1094,7 +1094,7 @@ static UIViewController *SCABVisiblePlayerViewController(void) {
             return cursor;
         }
     }
-    for (UIViewController *child in top.children) {
+    for (UIViewController *child in top.childViewControllers) {
         NSString *name = NSStringFromClass([child class]);
         if ([name containsString:@"Player"] && ![name containsString:@"AdPlayer"] &&
             ![name containsString:@"PlayerTransition"]) {

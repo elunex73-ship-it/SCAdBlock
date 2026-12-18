@@ -22,7 +22,11 @@ Open the menu in one of two ways:
 The menu is a sheet titled "Ven's Tweak" with two toggles:
 
 - "Ad blocker" (on by default): turns the ad checks and the URL blocking on or off. Saved under `ven.tweak.adblock.enabled`.
-- "Full catalogue" (on by default): clears the `snipped` (30 s preview), `blocked` (region block), `monetizable`, `subMidTier` and `subHighTier` (Go+ tier) flags on the play queue track objects (`PlayQueueTrack`, `_TtC10SoundCloud24PlayQueueItemTrackEntity`, `PlayQueueItemProxy` and Playback's lazy play queue track), and makes `AdPlayQueueManager -isItemMonetizable:` and `isMonetizable` / `isMonetizableAdGeo` return NO. Saved under `ven.tweak.fullcatalogue.enabled`. When it is off, all hooks return the app's real values. This is a client-side flag change; see the note above.
+- "Full catalogue" (on by default): makes SoundCloud treat the account as a SoundCloud Go+ subscriber on the device. Saved under `ven.tweak.fullcatalogue.enabled`. Restart SoundCloud after changing it. It does three things:
+  - Rewrites the answer of `https://api-mobile.soundcloud.com/configuration/ios`: the `plan` becomes the Go+ plan (`high_tier`, `go-plus`, `SoundCloud Go+`), the `features` list has `offline_sync`, `no_audio_ads`, `hq_audio` and `system_playlist_in_library` enabled, and `upsells` is empty. This is the same change that the SoundCloud Go+ Loon plugin makes at the network level.
+  - Removes the upgrade tab and the "listen without ads" badge from the `appleUpsellsLegacy` GraphQL answer.
+  - Hooks the app's own checks: `UpsellManager` returns NO for `shouldUpsell`, `shouldUpsellForTrack:`, `shouldUpsellForPlaylist:`, `shouldShowTabBarUpsell` and `shouldUpsellGoLite` (and YES for `canNotUpsell`); `GoLitePlanManager -isGoLiteAvailable` returns NO; `UserFeaturesService` returns YES for `isNoAudioAdsEnabled`, `isHQAudioFeatureEnabled` and `isOfflineSyncFeatureEnabled`; and the play queue tracks report `snipped`, `blocked`, `monetizable`, `subMidTier`, `subHighTier`, `isMonetizable`, `isMonetizableAdGeo` and `AdPlayQueueManager -isItemMonetizable:` as NO.
+  When the toggle is off, all of this returns to the app's real values. This is a client-side change; it does not give your account a real subscription. The server can still refuse a stream.
 
 How the two entry points work:
 
@@ -31,7 +35,7 @@ How the two entry points work:
 
 ## Files
 
-- `tweak/Tweak.m`: the tweak source. It has the ad blocking hooks (`AdsRequestPermitter -shouldRequestAds` returns NO, `DisplayAdBannerFeatureProvider -canRequestAdBanner` returns NO, ad blocking `NSURLProtocol` in `NSURLSessionConfiguration -protocolClasses`), the full catalogue hooks (see the menu section), the menu and its two entry points, and the sideload fixes.
+- `tweak/Tweak.m`: the tweak source. It has the ad blocking hooks (`AdsRequestPermitter -shouldRequestAds` returns NO, `DisplayAdBannerFeatureProvider -canRequestAdBanner` returns NO), an `NSURLProtocol` added to every `NSURLSession` that blocks ad URLs and rewrites the configuration and upsell GraphQL answers, the full catalogue hooks (see the menu section), the menu and its two entry points, and the sideload fixes.
 - `tweak/Makefile`, `tweak/scadblock.plist`: Theos tweak build files.
 - `codemagic.yaml`: builds `dist/scadblock.dylib` on Codemagic (mac_mini_m2).
 - `scripts/patch_ipa.py`: injects the dylib into a decrypted SoundCloud IPA:

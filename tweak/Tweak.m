@@ -123,16 +123,123 @@ static BOOL SCABIsAdRequest(NSURLRequest *request) {
     return NO;
 }
 
-#pragma mark - Ad blocking URL protocol
+#pragma mark - Configuration rewriting (full catalogue)
+
+// SoundCloud asks https://api-mobile.soundcloud.com/configuration/ios which plan the
+// account has and which features are on. It builds the plan, ads and audio quality
+// state from that answer. When the Full catalogue toggle is on, the answer is changed
+// so the app sees an active SoundCloud Go+ plan with every Go+ feature enabled and no
+// upsell entries. The same change as the SoundCloud Go+ Loon plugin does at the
+// network level. The GraphQL answer that carries the upgrade tab and badge is
+// cleaned too.
+
+static BOOL SCABIsConfigRequest(NSURLRequest *request) {
+    NSURL *url = request.URL;
+    NSString *host = url.host.lowercaseString;
+    NSString *path = url.path ?: @"";
+    if (![host hasSuffix:@"soundcloud.com"]) return NO;
+    return [path hasSuffix:@"/configuration/ios"];
+}
+
+static BOOL SCABIsGraphUpsellRequest(NSURLRequest *request) {
+    NSURL *url = request.URL;
+    if (![url.host.lowercaseString isEqualToString:@"graph.soundcloud.com"]) return NO;
+    if (![url.path isEqualToString:@"/graphql"]) return NO;
+    NSData *body = request.HTTPBody;
+    if (body.length == 0) return NO;
+    NSString *bodyString = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+    return [bodyString containsString:@"appleUpsellsLegacy"];
+}
+
+static NSDictionary *SCABGoPlusPlan(void) {
+    return @{
+        @"vendor": @"apple",
+        @"id": @"high_tier",
+        @"manageable": @YES,
+        @"plan_upsells": @[],
+        @"plan_id": @"go-plus",
+        @"upsells": @[],
+        @"plan_name": @"SoundCloud Go+",
+        @"trial_days": @0,
+    };
+}
+
+static NSArray *SCABGoPlusFeatures(void) {
+    return @[
+        @{@"name": @"offline_sync", @"enabled": @YES, @"plans": @[@"mid_tier", @"high_tier"]},
+        @{@"name": @"no_audio_ads", @"enabled": @YES, @"plans": @[@"mid_tier", @"high_tier"]},
+        @{@"name": @"hq_audio", @"enabled": @YES, @"plans": @[@"high_tier"]},
+        @{@"name": @"system_playlist_in_library", @"enabled": @YES, @"plans": @[]},
+        @{@"name": @"ads_krux", @"enabled": @NO, @"plans": @[]},
+        @{@"name": @"new_home", @"enabled": @YES, @"plans": @[]},
+        @{@"name": @"spotlight", @"enabled": @NO, @"plans": @[]},
+    ];
+}
+
+static NSData *SCABRewriteConfigResponse(NSData *data) {
+    if (data.length == 0) return data;
+    NSError *error = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data
+                                              options:NSJSONReadingMutableContainers
+                                                error:&error];
+    if (![json isKindOfClass:[NSMutableDictionary class]]) return data;
+
+    NSMutableDictionary *dictionary = (NSMutableDictionary *)json;
+    dictionary[@"plan"] = SCABGoPlusPlan();
+    dictionary[@"features"] = SCABGoPlusFeatures();
+    dictionary[@"upsells"] = @{};
+
+    NSData *rewritten = [NSJSONSerialization dataWithJSONObject:dictionary options:0 error:&error];
+    return rewritten ?: data;
+}
+
+static NSData *SCABRewriteGraphQLResponse(NSData *data) {
+    if (data.length == 0) return data;
+    NSData *marker = [@"appleUpsellsLegacy" dataUsingEncoding:NSUTF8StringEncoding];
+    if ([data rangeOfData:marker options:0 range:NSMakeRange(0, data.length)].location == NSNotFound) {
+        return data;
+    }
+
+    NSError *error = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data
+                                              options:NSJSONReadingMutableContainers
+                                                error:&error];
+    if (![json isKindOfClass:[NSMutableDictionary class]]) return data;
+
+    NSMutableDictionary *dictionary = (NSMutableDictionary *)json;
+    id dataDictionary = dictionary[@"data"];
+    if (![dataDictionary isKindOfClass:[NSMutableDictionary class]]) return data;
+
+    id upsells = ((NSMutableDictionary *)dataDictionary)[@"appleUpsellsLegacy"];
+    if (![upsells isKindOfClass:[NSMutableDictionary class]]) return data;
+
+    ((NSMutableDictionary *)upsells)[@"navBar"] = [NSNull null];
+    ((NSMutableDictionary *)upsells)[@"tabBar"] = [NSNull null];
+
+    NSData *rewritten = [NSJSONSerialization dataWithJSONObject:dictionary options:0 error:&error];
+    return rewritten ?: data;
+}
+
+#pragma mark - Ad blocking and configuration URL protocol
 
 @interface SCAdBlockProtocol : NSURLProtocol
+@end
+
+@interface SCAdBlockProtocol ()
+@property (nonatomic, strong) NSURLSessionDataTask *task;
 @end
 
 @implementation SCAdBlockProtocol
 
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
-    if (!SCABIsAdBlockEnabled()) return NO;
-    return SCABIsAdRequest(request);
+    // Skip requests that this protocol started itself.
+    if ([NSURLProtocol propertyForKey:@"SCAdBlockHandled" inRequest:request]) return NO;
+    if (SCABIsAdBlockEnabled() && SCABIsAdRequest(request)) return YES;
+    if (SCABIsFullCatalogueEnabled() &&
+        (SCABIsConfigRequest(request) || SCABIsGraphUpsellRequest(request))) {
+        return YES;
+    }
+    return NO;
 }
 
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
@@ -140,14 +247,76 @@ static BOOL SCABIsAdRequest(NSURLRequest *request) {
 }
 
 - (void)startLoading {
-    // Fail at once. Nothing is loaded from the ad server.
-    [self.client URLProtocol:self didFailWithError:
-        [NSError errorWithDomain:NSURLErrorDomain
-                            code:NSURLErrorCannotConnectToHost
-                        userInfo:nil]];
+    if (!SCABIsConfigRequest(self.request) && !SCABIsGraphUpsellRequest(self.request)) {
+        // Ad request: fail at once. Nothing is loaded from the ad server.
+        [self.client URLProtocol:self didFailWithError:
+            [NSError errorWithDomain:NSURLErrorDomain
+                                code:NSURLErrorCannotConnectToHost
+                            userInfo:nil]];
+        return;
+    }
+
+    // Load the real answer, then change it before the app sees it.
+    NSMutableURLRequest *fetchRequest = [self.request mutableCopy];
+    [NSURLProtocol setProperty:@YES forKey:@"SCAdBlockHandled" inRequest:fetchRequest];
+
+    __weak SCAdBlockProtocol *weakSelf = self;
+    self.task = [[NSURLSession sharedSession] dataTaskWithRequest:fetchRequest
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            SCAdBlockProtocol *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                SCAdBlockProtocol *innerSelf = strongSelf;
+                if (!innerSelf.task) return;
+                innerSelf.task = nil;
+
+                if (error) {
+                    [innerSelf.client URLProtocol:innerSelf didFailWithError:error];
+                    return;
+                }
+
+                NSData *body = data;
+                if (SCABIsConfigRequest(innerSelf.request)) {
+                    body = SCABRewriteConfigResponse(body);
+                } else if (SCABIsGraphUpsellRequest(innerSelf.request)) {
+                    body = SCABRewriteGraphQLResponse(body);
+                }
+
+                // The body is now plain JSON, so drop the old length and encoding headers.
+                NSURLResponse *finalResponse = response;
+                if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                    NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+                    NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+                    for (NSString *key in http.allHeaderFields) {
+                        NSString *lower = key.lowercaseString;
+                        if ([lower isEqualToString:@"content-length"] ||
+                            [lower isEqualToString:@"content-encoding"] ||
+                            [lower isEqualToString:@"transfer-encoding"]) {
+                            continue;
+                        }
+                        headers[key] = http.allHeaderFields[key];
+                    }
+                    finalResponse = [[NSHTTPURLResponse alloc] initWithURL:http.URL
+                                                                statusCode:http.statusCode
+                                                               HTTPVersion:@"HTTP/1.1"
+                                                              headerFields:headers];
+                }
+
+                [innerSelf.client URLProtocol:innerSelf
+                            didReceiveResponse:finalResponse
+                            cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+                if (body.length > 0) {
+                    [innerSelf.client URLProtocol:innerSelf didLoadData:body];
+                }
+                [innerSelf.client URLProtocolDidFinishLoading:innerSelf];
+            });
+        }];
+    [self.task resume];
 }
 
 - (void)stopLoading {
+    [self.task cancel];
+    self.task = nil;
 }
 
 @end
@@ -159,7 +328,7 @@ static NSArray *(*SCABOriginalProtocolClasses)(id, SEL);
 static NSArray *SCABProtocolClasses(id self, SEL _cmd) {
     NSArray *classes = SCABOriginalProtocolClasses ? SCABOriginalProtocolClasses(self, _cmd) : nil;
     if (!classes) classes = @[];
-    if (!SCABIsAdBlockEnabled()) return classes;
+    if (!SCABIsAdBlockEnabled() && !SCABIsFullCatalogueEnabled()) return classes;
     if ([classes containsObject:[SCAdBlockProtocol class]]) return classes;
     return [@[[SCAdBlockProtocol class]] arrayByAddingObjectsFromArray:classes];
 }
@@ -223,6 +392,23 @@ static void SCABHookBoolGetterNo(const char *className, const char *selectorName
     IMP original = method_getImplementation(method);
     IMP replacement = imp_implementationWithBlock(^BOOL(id _self) {
         if (SCABIsFullCatalogueEnabled()) return NO;
+        return ((BOOL (*)(id, SEL))original)(_self, sel);
+    });
+    method_setImplementation(method, replacement);
+}
+
+// BOOL getter that returns YES when the toggle is on.
+static void SCABHookBoolGetterYes(const char *className, const char *selectorName) {
+    Class cls = objc_getClass(className);
+    if (!cls) return;
+
+    SEL sel = sel_registerName(selectorName);
+    Method method = SCABOwnInstanceMethod(cls, sel);
+    if (!method) return;
+
+    IMP original = method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^BOOL(id _self) {
+        if (SCABIsFullCatalogueEnabled()) return YES;
         return ((BOOL (*)(id, SEL))original)(_self, sel);
     });
     method_setImplementation(method, replacement);
@@ -296,6 +482,21 @@ static void SCABInstallFullCatalogueHooks(void) {
     }
 
     SCABHookBoolGetterWithObjectNo("AdPlayQueueManager", "isItemMonetizable:");
+
+    // No paywall or upsell screens.
+    SCABHookBoolGetterNo("_TtC10SoundCloud13UpsellManager", "shouldUpsell");
+    SCABHookBoolGetterNo("_TtC10SoundCloud13UpsellManager", "shouldUpsellCreator");
+    SCABHookBoolGetterNo("_TtC10SoundCloud13UpsellManager", "shouldShowTabBarUpsell");
+    SCABHookBoolGetterNo("_TtC10SoundCloud13UpsellManager", "shouldUpsellGoLite");
+    SCABHookBoolGetterWithObjectNo("_TtC10SoundCloud13UpsellManager", "shouldUpsellForTrack:");
+    SCABHookBoolGetterWithObjectNo("_TtC10SoundCloud13UpsellManager", "shouldUpsellForPlaylist:");
+    SCABHookBoolGetterYes("_TtC10SoundCloud13UpsellManager", "canNotUpsell");
+    SCABHookBoolGetterNo("_TtC10SoundCloud17GoLitePlanManager", "isGoLiteAvailable");
+
+    // Go+ user features look enabled.
+    SCABHookBoolGetterYes("_TtC10SoundCloud19UserFeaturesService", "isNoAudioAdsEnabled");
+    SCABHookBoolGetterYes("_TtC10SoundCloud19UserFeaturesService", "isHQAudioFeatureEnabled");
+    SCABHookBoolGetterYes("_TtC10SoundCloud19UserFeaturesService", "isOfflineSyncFeatureEnabled");
 }
 
 #pragma mark - Settings menu

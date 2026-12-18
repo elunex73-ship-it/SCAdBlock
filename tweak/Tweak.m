@@ -2572,12 +2572,89 @@ static BOOL SCABIsMessagesScreenVisible(UIWindow *window) {
     [self updateLyricsButtonForWindow:window];
 }
 
+// SoundCloud's comment box (the "Comment..." bar with the emoji reactions) sits
+// right where the three glass buttons go, so it is put away while they show.
+static NSHashTable *SCABHiddenCommentBars(void) {
+    static NSHashTable *bars;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        bars = [NSHashTable weakObjectsHashTable];
+    });
+    return bars;
+}
+
+static UIView *SCABCommentBarFallback(UIView *root) {
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    NSInteger visited = 0;
+    while (queue.count > 0 && visited < 1500) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if ([view isKindOfClass:[UITextField class]]) {
+            NSString *placeholder = (((UITextField *)view).placeholder ?: @"").lowercaseString;
+            if ([placeholder containsString:@"comment"]) {
+                UIView *bar = view;
+                for (int i = 0; i < 4 && bar.superview && bar.superview != root; i++) {
+                    CGRect frame = [bar.superview convertRect:bar.superview.bounds toView:root];
+                    if (frame.size.height > 100.0) break;
+                    bar = bar.superview;
+                }
+                return bar;
+            }
+        }
+        for (UIView *subview in view.subviews) [queue addObject:subview];
+    }
+    return nil;
+}
+
+static void SCABSetCommentBarHidden(UIView *playerView, BOOL hide) {
+    if (!hide) {
+        for (UIView *bar in SCABHiddenCommentBars().allObjects) {
+            bar.alpha = 1.0;
+            bar.userInteractionEnabled = YES;
+            bar.accessibilityElementsHidden = NO;
+        }
+        return;
+    }
+    if (!playerView) return;
+
+    NSMutableArray<UIView *> *targets = [NSMutableArray array];
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:playerView];
+    NSInteger visited = 0;
+    while (queue.count > 0 && visited < 2000) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        NSString *name = NSStringFromClass([view class]);
+        if ([name containsString:@"PlayerInputOverlay"] || [name containsString:@"CommentInput"]
+            || [name containsString:@"CommentBar"]) {
+            [targets addObject:view];
+            continue;
+        }
+        for (UIView *subview in view.subviews) [queue addObject:subview];
+    }
+    if (targets.count == 0) {
+        UIView *fallback = SCABCommentBarFallback(playerView);
+        if (fallback) [targets addObject:fallback];
+    }
+
+    for (UIView *bar in targets) {
+        if (bar.alpha > 0.0) {
+            [SCABHiddenCommentBars() addObject:bar];
+        }
+        bar.alpha = 0.0;
+        bar.userInteractionEnabled = NO;
+        bar.accessibilityElementsHidden = YES;
+    }
+}
+
 - (void)updateLyricsButtonForWindow:(UIWindow *)window {
     NSString *title = SCABNowPlayingTitle();
     UIViewController *playerController = SCABVisiblePlayerViewController();
     BOOL playerVisible = (playerController != nil) ||
         (title.length > 0 && SCABViewShowsTitleNearTop(window, window, title));
     BOOL show = SCABIsLyricsEnabled() && title.length > 0 && playerVisible;
+    SCABSetCommentBarHidden(playerController.view, show);
     if (!show) {
         if (self.playerButtonRow) {
             [self.playerButtonRow removeFromSuperview];

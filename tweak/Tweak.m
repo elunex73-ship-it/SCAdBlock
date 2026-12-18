@@ -802,17 +802,44 @@ static void SCABNavigationBarLayoutSubviews(id self, SEL _cmd) {
     SCABShapeGlass(pane, 0.0);
 }
 
+@interface SCABGlassButton : UIButton
+@end
+
+@implementation SCABGlassButton
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIVisualEffectView *pane = objc_getAssociatedObject(self, &SCABGlassPaneKey);
+    if (!SCABIsLiquidGlassEnabled()) {
+        if (pane) pane.hidden = YES;
+        return;
+    }
+    if (!pane) {
+        pane = [[UIVisualEffectView alloc] initWithEffect:SCABGlassEffect()];
+        pane.userInteractionEnabled = NO;
+        objc_setAssociatedObject(self, &SCABGlassPaneKey, pane, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (pane.superview != self) [self insertSubview:pane atIndex:0];
+    pane.hidden = NO;
+    pane.frame = self.bounds;
+    pane.layer.cornerRadius = self.bounds.size.height / 2.0;
+    pane.layer.cornerCurve = kCACornerCurveContinuous;
+    pane.clipsToBounds = YES;
+    [self sendSubviewToBack:pane];
+}
+
+@end
+
 static UIButton *SCABMakePillButton(NSString *title, NSString *imageName) {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *button = [SCABGlassButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration *configuration = [UIButtonConfiguration filledButtonConfiguration];
     configuration.title = title;
     configuration.image = [UIImage systemImageNamed:imageName];
     configuration.imagePlacement = NSDirectionalRectEdgeLeading;
     configuration.imagePadding = 6.0;
     configuration.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    configuration.contentInsets = NSDirectionalEdgeInsetsMake(9.0, 16.0, 9.0, 16.0);
+    configuration.contentInsets = NSDirectionalEdgeInsetsMake(8.0, 15.0, 8.0, 15.0);
     if (SCABIsLiquidGlassEnabled()) {
-        configuration.background.visualEffect = SCABGlassEffect();
         configuration.baseBackgroundColor = [UIColor clearColor];
         configuration.baseForegroundColor = [UIColor labelColor];
     } else {
@@ -1020,6 +1047,170 @@ static UIViewController *SCABTopmostViewController(UIViewController *vc) {
     return vc;
 }
 
+#pragma mark - Player control and player glass
+
+static NSTimeInterval SCABNowPlayingDuration(void);
+
+static __weak id SCABCapturedPlayer;
+static double (*SCABOrigPlayheadPosition)(id, SEL);
+
+static double SCABPlayheadPosition(id self, SEL _cmd) {
+    SCABCapturedPlayer = self;
+    return SCABOrigPlayheadPosition ? SCABOrigPlayheadPosition(self, _cmd) : 0.0;
+}
+
+// Catch the playback Player object while the app reads its playhead, so that a
+// lyric line can seek it later. Safe to call often; it installs once.
+static void SCABInstallPlayerCaptureHooks(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    const char *classNames[] = {"Player", "_TtC8Playback6Player", "_TtC10SoundCloud6Player"};
+    for (size_t i = 0; i < sizeof(classNames) / sizeof(classNames[0]); i++) {
+        Class cls = objc_getClass(classNames[i]);
+        if (!cls) continue;
+        SEL sel = sel_registerName("playheadPosition");
+        Method method = SCABOwnInstanceMethod(cls, sel);
+        if (!method) continue;
+        SCABOrigPlayheadPosition = (double (*)(id, SEL))method_getImplementation(method);
+        IMP replacement = imp_implementationWithBlock(^double(id _self) {
+            SCABCapturedPlayer = _self;
+            return SCABOrigPlayheadPosition ? SCABOrigPlayheadPosition(_self, sel) : 0.0;
+        });
+        method_setImplementation(method, replacement);
+        installed = YES;
+        break;
+    }
+}
+
+static UIViewController *SCABVisiblePlayerViewController(void) {
+    UIWindow *window = SCABKeyWindow();
+    if (!window) return nil;
+
+    UIViewController *top = SCABTopmostViewController(window.rootViewController);
+    for (UIViewController *cursor = top; cursor; cursor = cursor.presentingViewController) {
+        NSString *name = NSStringFromClass([cursor class]);
+        if ([name containsString:@"Player"] && ![name containsString:@"AdPlayer"] &&
+            ![name containsString:@"PlayerTransition"]) {
+            return cursor;
+        }
+    }
+    for (UIViewController *child in top.children) {
+        NSString *name = NSStringFromClass([child class]);
+        if ([name containsString:@"Player"] && ![name containsString:@"AdPlayer"] &&
+            ![name containsString:@"PlayerTransition"]) {
+            return child;
+        }
+    }
+    return nil;
+}
+
+static BOOL SCABInvokeNumberSelector(id target, NSString *selectorName, double value) {
+    if (!target) return NO;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![target respondsToSelector:selector]) return NO;
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments < 3) return NO;
+
+    NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+    invocation.target = target;
+    invocation.selector = selector;
+    const char *type = [signature getArgumentTypeAtIndex:2];
+    if (!type) return NO;
+    if (type[0] == 'd') {
+        double argument = value;
+        [invocation setArgument:&argument atIndex:2];
+    } else if (type[0] == 'f') {
+        float argument = (float)value;
+        [invocation setArgument:&argument atIndex:2];
+    } else if (type[0] == 'q') {
+        long long argument = (long long)value;
+        [invocation setArgument:&argument atIndex:2];
+    } else if (type[0] == 'i') {
+        int argument = (int)value;
+        [invocation setArgument:&argument atIndex:2];
+    } else if (type[0] == '@') {
+        NSNumber *argument = [NSNumber numberWithDouble:value];
+        [invocation setArgument:&argument atIndex:2];
+    } else {
+        return NO;
+    }
+    [invocation retainArguments];
+    [invocation invoke];
+    return YES;
+}
+
+static void SCABSeekToTime(NSTimeInterval time) {
+    if (time < 0.0) time = 0.0;
+    NSTimeInterval duration = SCABNowPlayingDuration();
+
+    id playerController = SCABVisiblePlayerViewController();
+    if (playerController) {
+        if (duration > 0.5) {
+            double progress = MIN(1.0, MAX(0.0, time / duration));
+            if (SCABInvokeNumberSelector(playerController, @"seekToProgress:", progress)) return;
+        }
+        if (SCABInvokeNumberSelector(playerController, @"seekToTime:", time)) return;
+    }
+
+    id player = SCABCapturedPlayer;
+    if (player) {
+        if (duration > 0.5) {
+            double progress = MIN(1.0, MAX(0.0, time / duration));
+            if (SCABInvokeNumberSelector(player, @"seekToProgress:", progress)) return;
+        }
+        if (SCABInvokeNumberSelector(player, @"seekToTime:", time)) return;
+    }
+}
+
+static void SCABCollectGradientViews(UIView *root, NSMutableArray<UIView *> *out) {
+    for (UIView *view in root.subviews) {
+        NSString *name = NSStringFromClass([view class]);
+        if ([name containsString:@"Gradient"]) [out addObject:view];
+        SCABCollectGradientViews(view, out);
+    }
+}
+
+// True when the song title is shown in the top part of the screen (the full player).
+static BOOL SCABViewShowsTitleNearTop(UIView *view, UIWindow *window, NSString *title) {
+    if (!view || view.hidden || view.alpha < 0.01) return NO;
+
+    NSString *text = nil;
+    if ([view isKindOfClass:[UILabel class]]) text = ((UILabel *)view).text;
+    else if ([view isKindOfClass:[UITextView class]]) text = ((UITextView *)view).text;
+    else if ([view isKindOfClass:[UIButton class]]) text = ((UIButton *)view).currentTitle;
+    if (text.length == 0) text = view.accessibilityLabel;
+
+    if (text.length > 0 && [text rangeOfString:title options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        CGRect frame = [view convertRect:view.bounds toView:window];
+        if (frame.size.width > 1.0 && frame.size.height > 1.0 &&
+            CGRectGetMidY(frame) < window.bounds.size.height * 0.45) {
+            return YES;
+        }
+    }
+
+    @try {
+        if ([view respondsToSelector:@selector(accessibilityElements)]) {
+            id elements = [view accessibilityElements];
+            if ([elements isKindOfClass:[NSArray class]]) {
+                for (id element in (NSArray *)elements) {
+                    if (![element respondsToSelector:@selector(accessibilityLabel)]) continue;
+                    id label = [element accessibilityLabel];
+                    if ([label isKindOfClass:[NSString class]] &&
+                        [(NSString *)label rangeOfString:title options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                        return YES;
+                    }
+                }
+            }
+        }
+    } @catch (__unused NSException *exception) {
+    }
+
+    for (UIView *subview in view.subviews) {
+        if (SCABViewShowsTitleNearTop(subview, window, title)) return YES;
+    }
+    return NO;
+}
+
 #pragma mark - Lyrics
 
 static NSString *SCABNowPlayingTitle(void) {
@@ -1061,6 +1252,11 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
 @property (nonatomic, assign) NSInteger currentLine;
 @property (nonatomic, assign) BOOL synced;
 @property (nonatomic, assign) NSInteger requestAttempt;
+@property (nonatomic, assign) NSTimeInterval baseElapsed;
+@property (nonatomic, assign) NSTimeInterval baseTimestamp;
+@property (nonatomic, assign) NSTimeInterval lastInfoElapsed;
+@property (nonatomic, assign) double playbackRate;
+@property (nonatomic, assign) BOOL hasAnchor;
 - (instancetype)initWithTitle:(NSString *)title artist:(NSString *)artist duration:(NSTimeInterval)duration;
 @end
 
@@ -1122,6 +1318,10 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
     self.lyricsView.alwaysBounceVertical = YES;
     self.lyricsView.textContainerInset = UIEdgeInsetsMake(14.0, 0.0, 24.0, 0.0);
     [self.view addSubview:self.lyricsView];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(lyricsTapped:)];
+    tap.cancelsTouchesInView = NO;
+    [self.lyricsView addGestureRecognizer:tap];
 
     self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1341,11 +1541,46 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
     self.lineRanges = ranges;
     self.currentLine = -1;
     self.synced = hasTimes;
+    self.hasAnchor = NO;
 
     if (hasTimes) {
         self.syncTimer = [NSTimer timerWithTimeInterval:0.25 target:self selector:@selector(syncTick) userInfo:nil repeats:YES];
         [[NSRunLoop mainRunLoop] addTimer:self.syncTimer forMode:NSRunLoopCommonModes];
         [self syncTick];
+    }
+}
+
+- (void)lyricsTapped:(UITapGestureRecognizer *)tap {
+    if (!self.synced || self.lineTimes.count == 0 || self.lineRanges.count == 0) return;
+    CGPoint point = [tap locationInView:self.lyricsView];
+    point.x -= self.lyricsView.textContainerInset.left + self.lyricsView.textContainer.lineFragmentPadding;
+    point.y -= self.lyricsView.textContainerInset.top;
+
+    // Find the lyric line whose drawn box contains the tap.
+    NSInteger tappedLine = -1;
+    for (NSUInteger i = 0; i < self.lineRanges.count; i++) {
+        NSRange range = [self.lineRanges[i] rangeValue];
+        NSRange glyphRange = [self.lyricsView.layoutManager glyphRangeForCharacterRange:range actualCharacterRange:NULL];
+        CGRect rect = [self.lyricsView.layoutManager boundingRectForGlyphRange:glyphRange inTextContainer:self.lyricsView.textContainer];
+        if (point.y >= rect.origin.y - 8.0 && point.y <= CGRectGetMaxY(rect) + 8.0) {
+            tappedLine = (NSInteger)i;
+            break;
+        }
+    }
+    if (tappedLine < 0) return;
+    if (tappedLine >= (NSInteger)self.lineTimes.count) return;
+
+    NSTimeInterval time = [self.lineTimes[tappedLine] doubleValue];
+    SCABSeekToTime(time);
+
+    // Move the highlight now, before the player reports its new time.
+    self.baseElapsed = time;
+    self.baseTimestamp = CACurrentMediaTime();
+    self.lastInfoElapsed = time;
+    self.playbackRate = 1.0;
+    self.hasAnchor = YES;
+    if (tappedLine != self.currentLine) {
+        [self highlightLine:tappedLine scroll:YES];
     }
 }
 
@@ -1396,7 +1631,22 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
         return;
     }
 
-    NSTimeInterval elapsed = SCABNowPlayingElapsed();
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    id elapsedValue = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
+    NSTimeInterval infoElapsed = [elapsedValue isKindOfClass:[NSNumber class]] ? [elapsedValue doubleValue] : 0.0;
+    id rateValue = info[MPNowPlayingInfoPropertyPlaybackRate];
+    double rate = [rateValue isKindOfClass:[NSNumber class]] ? [rateValue doubleValue] : 1.0;
+    NSTimeInterval now = CACurrentMediaTime();
+
+    if (!self.hasAnchor || fabs(infoElapsed - self.lastInfoElapsed) > 0.05 || fabs(rate - self.playbackRate) > 0.001) {
+        self.baseElapsed = infoElapsed;
+        self.baseTimestamp = now;
+        self.lastInfoElapsed = infoElapsed;
+        self.playbackRate = rate;
+        self.hasAnchor = YES;
+    }
+    NSTimeInterval elapsed = self.baseElapsed + (now - self.baseTimestamp) * self.playbackRate;
+
     NSInteger index = 0;
     for (NSUInteger i = 0; i < self.lineTimes.count; i++) {
         if ([self.lineTimes[i] doubleValue] <= elapsed + 0.15) {
@@ -1438,6 +1688,7 @@ static void SCABPresentLyrics(void) {
 @interface SCABMenuManager : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UIButton *messagesButton;
 @property (nonatomic, weak) UIButton *lyricsButton;
+@property (nonatomic, assign) BOOL lyricsButtonPlayerMode;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, assign) BOOL menuPresenting;
 + (instancetype)shared;
@@ -1689,24 +1940,8 @@ static BOOL SCABIsMessagesScreenVisible(UIWindow *window) {
 
     [self.messagesButton removeFromSuperview];
 
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *button = SCABMakePillButton(@"Ven's Tweak", @"gearshape.fill");
     button.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UIButtonConfiguration *configuration = [UIButtonConfiguration filledButtonConfiguration];
-    configuration.title = @"Ven's Tweak";
-    configuration.image = [UIImage systemImageNamed:@"gearshape.fill"];
-    configuration.imagePlacement = NSDirectionalRectEdgeLeading;
-    configuration.imagePadding = 8.0;
-    configuration.baseBackgroundColor = [UIColor secondarySystemBackgroundColor];
-    configuration.baseForegroundColor = [UIColor labelColor];
-    configuration.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    configuration.contentInsets = NSDirectionalEdgeInsetsMake(10.0, 18.0, 10.0, 18.0);
-    button.configuration = configuration;
-
-    button.layer.shadowColor = [UIColor blackColor].CGColor;
-    button.layer.shadowOpacity = 0.18f;
-    button.layer.shadowRadius = 10.0;
-    button.layer.shadowOffset = CGSizeMake(0.0, 4.0);
     button.accessibilityIdentifier = @"ven_tweak_button";
 
     [button addTarget:self action:@selector(openMenuTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -1733,23 +1968,33 @@ static BOOL SCABIsMessagesScreenVisible(UIWindow *window) {
     if (!window) return;
 
     [self installOnWindow:window];
+    SCABInstallPlayerCaptureHooks();
 
     BOOL messagesVisible = SCABIsMessagesScreenVisible(window);
     [self updateMessagesButtonForWindow:window visible:messagesVisible];
+    [self updatePlayerGlassForWindow:window];
     [self updateLyricsButtonForWindow:window];
 }
 
 - (void)updateLyricsButtonForWindow:(UIWindow *)window {
-    BOOL show = SCABIsLyricsEnabled() && SCABNowPlayingTitle().length > 0;
+    NSString *title = SCABNowPlayingTitle();
+    UIViewController *playerController = SCABVisiblePlayerViewController();
+    BOOL playerVisible = (playerController != nil) ||
+        (title.length > 0 && SCABViewShowsTitleNearTop(window, window, title));
+    BOOL show = SCABIsLyricsEnabled() && title.length > 0 && playerVisible;
     if (!show) {
         if (self.lyricsButton) {
             [self.lyricsButton removeFromSuperview];
             self.lyricsButton = nil;
         }
+        self.lyricsButtonPlayerMode = NO;
         return;
     }
 
-    if (self.lyricsButton && self.lyricsButton.window == window && !self.lyricsButton.hidden) return;
+    if (self.lyricsButton && self.lyricsButton.window == window && !self.lyricsButton.hidden &&
+        self.lyricsButtonPlayerMode) {
+        return;
+    }
 
     [self.lyricsButton removeFromSuperview];
 
@@ -1760,13 +2005,45 @@ static BOOL SCABIsMessagesScreenVisible(UIWindow *window) {
     [button addTarget:self action:@selector(lyricsTapped) forControlEvents:UIControlEventTouchUpInside];
     [window addSubview:button];
 
+    // Under the track title and artist at the top of the full player.
     [NSLayoutConstraint activateConstraints:@[
-        [button.trailingAnchor constraintEqualToAnchor:window.trailingAnchor constant:-16.0],
-        [button.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-96.0],
-        [button.heightAnchor constraintEqualToConstant:42.0],
+        [button.leadingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.leadingAnchor constant:20.0],
+        [button.topAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.topAnchor constant:112.0],
+        [button.heightAnchor constraintEqualToConstant:38.0],
     ]];
 
     self.lyricsButton = button;
+    self.lyricsButtonPlayerMode = YES;
+}
+
+- (void)updatePlayerGlassForWindow:(UIWindow *)window {
+    UIViewController *playerController = SCABVisiblePlayerViewController();
+    if (!playerController) return;
+    UIView *view = playerController.view;
+    if (!view || view.bounds.size.width < 1.0) return;
+
+    BOOL on = SCABIsLiquidGlassEnabled();
+    NSMutableArray<UIView *> *gradients = [NSMutableArray array];
+    SCABCollectGradientViews(view, gradients);
+    for (UIView *gradient in gradients) {
+        CGRect frame = [gradient convertRect:gradient.bounds toView:view];
+        BOOL large = frame.size.width >= view.bounds.size.width * 0.6 &&
+                     frame.size.height >= view.bounds.size.height * 0.4;
+        if (large) gradient.hidden = on;
+    }
+
+    UIVisualEffectView *pane = objc_getAssociatedObject(view, &SCABGlassPaneKey);
+    if (!on) {
+        if (pane) pane.hidden = YES;
+        return;
+    }
+
+    view.backgroundColor = [UIColor clearColor];
+    pane = SCABGlassPane(view);
+    pane.hidden = NO;
+    pane.frame = view.bounds;
+    [view sendSubviewToBack:pane];
+    SCABShapeGlass(pane, 0.0);
 }
 
 - (void)lyricsTapped {
@@ -2120,6 +2397,7 @@ __attribute__((constructor)) static void SCAdBlockInit(void) {
                     @selector(layoutSubviews),
                     (IMP)SCABNavigationBarLayoutSubviews,
                     (IMP *)&SCABOrigNavigationBarLayoutSubviews);
+        SCABInstallPlayerCaptureHooks();
 
         // --- tweak menu ---
         SCABSwizzle([UIWindow class],

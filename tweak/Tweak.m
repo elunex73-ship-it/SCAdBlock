@@ -32,6 +32,18 @@ static void SCABSetAdBlockEnabled(BOOL enabled) {
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
+static NSString *const SCABFullCatalogueDefaultsKey = @"ven.tweak.fullcatalogue.enabled";
+
+static BOOL SCABIsFullCatalogueEnabled(void) {
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:SCABFullCatalogueDefaultsKey];
+    return value == nil ? YES : [value boolValue];
+}
+
+static void SCABSetFullCatalogueEnabled(BOOL enabled) {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:SCABFullCatalogueDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
 #pragma mark - Blocked requests
 
 static NSArray<NSString *> *SCABBlockedHosts(void) {
@@ -178,11 +190,120 @@ static void SCABInstallBoolHook(const char *className, const char *selectorName,
     *origOut = (BOOL (*)(id, SEL))method_setImplementation(method, (IMP)replacement);
 }
 
+#pragma mark - Full catalogue
+
+// When this is on, tracks that SoundCloud marks as previews (snipped), Go+ only
+// (monetizable, subMidTier, subHighTier) or blocked in your region play in full.
+// The flags live on the play queue track objects: the old ObjC PlayQueueTrack,
+// the Swift PlayQueueItemTrackEntity, PlayQueueItemProxy and the lazy Playback track.
+
+static Method SCABOwnInstanceMethod(Class cls, SEL sel) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    Method found = NULL;
+    for (unsigned int i = 0; i < count; i++) {
+        if (sel_isEqual(method_getName(methods[i]), sel)) {
+            found = methods[i];
+            break;
+        }
+    }
+    if (methods) free(methods);
+    return found;
+}
+
+// BOOL getter: returns NO when the toggle is on, the real value when it is off.
+static void SCABHookBoolGetterNo(const char *className, const char *selectorName) {
+    Class cls = objc_getClass(className);
+    if (!cls) return;
+
+    SEL sel = sel_registerName(selectorName);
+    Method method = SCABOwnInstanceMethod(cls, sel);
+    if (!method) return;
+
+    IMP original = method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^BOOL(id _self) {
+        if (SCABIsFullCatalogueEnabled()) return NO;
+        return ((BOOL (*)(id, SEL))original)(_self, sel);
+    });
+    method_setImplementation(method, replacement);
+}
+
+// BOOL setter: drops the write when the toggle is on, so the value stays NO.
+static void SCABHookBoolSetterNo(const char *className, const char *selectorName) {
+    Class cls = objc_getClass(className);
+    if (!cls) return;
+
+    SEL sel = sel_registerName(selectorName);
+    Method method = SCABOwnInstanceMethod(cls, sel);
+    if (!method) return;
+
+    IMP original = method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^void(id _self, BOOL value) {
+        if (SCABIsFullCatalogueEnabled()) return;
+        ((void (*)(id, SEL, BOOL))original)(_self, sel, value);
+    });
+    method_setImplementation(method, replacement);
+}
+
+// BOOL method with one object argument (for example isItemMonetizable:).
+static void SCABHookBoolGetterWithObjectNo(const char *className, const char *selectorName) {
+    Class cls = objc_getClass(className);
+    if (!cls) return;
+
+    SEL sel = sel_registerName(selectorName);
+    Method method = SCABOwnInstanceMethod(cls, sel);
+    if (!method) return;
+
+    IMP original = method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^BOOL(id _self, id argument) {
+        if (SCABIsFullCatalogueEnabled()) return NO;
+        return ((BOOL (*)(id, SEL, id))original)(_self, sel, argument);
+    });
+    method_setImplementation(method, replacement);
+}
+
+static void SCABInstallFullCatalogueHooks(void) {
+    const char *classes[] = {
+        "PlayQueueTrack",
+        "_TtC10SoundCloud24PlayQueueItemTrackEntity",
+        "PlayQueueItemProxy",
+        "_TtC8PlaybackP33_369B6C52DBDDC945B3752121F00627CA22LazyPlayQueueItemTrack",
+    };
+    const char *getters[] = {
+        "snipped",
+        "blocked",
+        "monetizable",
+        "subMidTier",
+        "subHighTier",
+        "isMonetizable",
+        "isMonetizableAdGeo",
+    };
+    const char *setters[] = {
+        "setSnipped:",
+        "setBlocked:",
+        "setMonetizable:",
+        "setSubMidTier:",
+        "setSubHighTier:",
+    };
+
+    for (size_t c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+        for (size_t g = 0; g < sizeof(getters) / sizeof(getters[0]); g++) {
+            SCABHookBoolGetterNo(classes[c], getters[g]);
+        }
+        for (size_t s = 0; s < sizeof(setters) / sizeof(setters[0]); s++) {
+            SCABHookBoolSetterNo(classes[c], setters[s]);
+        }
+    }
+
+    SCABHookBoolGetterWithObjectNo("AdPlayQueueManager", "isItemMonetizable:");
+}
+
 #pragma mark - Settings menu
 
 @interface SCABSettingsViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UISwitch *adBlockSwitch;
+@property (nonatomic, strong) UISwitch *fullCatalogueSwitch;
 @end
 
 @implementation SCABSettingsViewController
@@ -216,6 +337,12 @@ static void SCABInstallBoolHook(const char *className, const char *selectorName,
     [self.adBlockSwitch addTarget:self
                            action:@selector(adBlockChanged:)
                  forControlEvents:UIControlEventValueChanged];
+
+    self.fullCatalogueSwitch = [[UISwitch alloc] init];
+    self.fullCatalogueSwitch.on = SCABIsFullCatalogueEnabled();
+    [self.fullCatalogueSwitch addTarget:self
+                                 action:@selector(fullCatalogueChanged:)
+                       forControlEvents:UIControlEventValueChanged];
 }
 
 - (void)doneTapped {
@@ -226,6 +353,10 @@ static void SCABInstallBoolHook(const char *className, const char *selectorName,
     SCABSetAdBlockEnabled(sender.isOn);
 }
 
+- (void)fullCatalogueChanged:(UISwitch *)sender {
+    SCABSetFullCatalogueEnabled(sender.isOn);
+}
+
 #pragma mark Table
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -233,7 +364,7 @@ static void SCABInstallBoolHook(const char *className, const char *selectorName,
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return 1;
+    return 2;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -241,7 +372,7 @@ static void SCABInstallBoolHook(const char *className, const char *selectorName,
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"Ad blocker removes audio ads, banners and ad network requests in SoundCloud.";
+    return @"Ad blocker removes audio ads, banners and ad network requests. Full catalogue plays preview-only, Go+ and region-blocked tracks in full.";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -251,15 +382,25 @@ static void SCABInstallBoolHook(const char *className, const char *selectorName,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellID];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
-    cell.textLabel.text = @"Ad blocker";
-    cell.accessoryView = self.adBlockSwitch;
+    if (indexPath.row == 0) {
+        cell.textLabel.text = @"Ad blocker";
+        cell.accessoryView = self.adBlockSwitch;
+    } else {
+        cell.textLabel.text = @"Full catalogue";
+        cell.accessoryView = self.fullCatalogueSwitch;
+    }
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    self.adBlockSwitch.on = !self.adBlockSwitch.isOn;
-    SCABSetAdBlockEnabled(self.adBlockSwitch.isOn);
+    if (indexPath.row == 0) {
+        self.adBlockSwitch.on = !self.adBlockSwitch.isOn;
+        SCABSetAdBlockEnabled(self.adBlockSwitch.isOn);
+    } else {
+        self.fullCatalogueSwitch.on = !self.fullCatalogueSwitch.isOn;
+        SCABSetFullCatalogueEnabled(self.fullCatalogueSwitch.isOn);
+    }
 }
 
 @end
@@ -933,6 +1074,9 @@ __attribute__((constructor)) static void SCAdBlockInit(void) {
                             "canRequestAdBanner",
                             &SCABOrigCanRequestAdBanner,
                             SCABCanRequestAdBanner);
+
+        // --- full catalogue ---
+        SCABInstallFullCatalogueHooks();
 
         // --- tweak menu ---
         SCABSwizzle([UIWindow class],

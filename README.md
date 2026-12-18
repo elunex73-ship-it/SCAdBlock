@@ -10,7 +10,7 @@ Target: SoundCloud 9.3.0 (`com.soundcloud.TouchApp`), arm64, iOS 18.5 or newer.
 - Banner ad slots on track, playlist, profile and search pages: the banner slot check returns NO, so the empty box is not created.
 - Ad network requests: requests to SoundCloud's ad endpoints (`/ads/...`, `/audio-ads`) and to ad network hosts (for example `ads.soundcloud.com`, `adswizz.com`, `htlbid.com`, `prebid-server.com`, `aditude.io`, `doubleclick.net`, `googlesyndication.com`, `an.facebook.com`) fail at once.
 
-Nothing from SoundCloud Go is unlocked.
+The ad blocker does not give you a Go+ subscription. The separate "Full catalogue" toggle clears the client-side preview, Go+ tier and region-block flags on play queue tracks (see below). If SoundCloud's server does not send the full stream URL for a track, the track still cannot play in full.
 
 ## Tweak menu
 
@@ -19,7 +19,10 @@ Open the menu in one of two ways:
 1. Press and hold the Home button in the bottom-left corner of the tab bar (about 0.45 s).
 2. Open Messages with the icon on the top right. A "Ven's Tweak" button appears at the bottom of the Messages screen. Tap it.
 
-The menu is a sheet titled "Ven's Tweak" with one toggle: "Ad blocker". It is on by default. The setting is saved in `NSUserDefaults` under `ven.tweak.adblock.enabled`. When the toggle is off, the ad checks and the URL blocking step aside and the app behaves as before.
+The menu is a sheet titled "Ven's Tweak" with two toggles:
+
+- "Ad blocker" (on by default): turns the ad checks and the URL blocking on or off. Saved under `ven.tweak.adblock.enabled`.
+- "Full catalogue" (on by default): clears the `snipped` (30 s preview), `blocked` (region block), `monetizable`, `subMidTier` and `subHighTier` (Go+ tier) flags on the play queue track objects (`PlayQueueTrack`, `_TtC10SoundCloud24PlayQueueItemTrackEntity`, `PlayQueueItemProxy` and Playback's lazy play queue track), and makes `AdPlayQueueManager -isItemMonetizable:` and `isMonetizable` / `isMonetizableAdGeo` return NO. Saved under `ven.tweak.fullcatalogue.enabled`. When it is off, all hooks return the app's real values. This is a client-side flag change; see the note above.
 
 How the two entry points work:
 
@@ -28,10 +31,7 @@ How the two entry points work:
 
 ## Files
 
-- `tweak/Tweak.m`: the tweak source. It hooks three things:
-  - `_TtC10SoundCloud19AdsRequestPermitter` `-shouldRequestAds` returns NO.
-  - `_TtC3Ads30DisplayAdBannerFeatureProvider` `-canRequestAdBanner` returns NO.
-  - `NSURLSessionConfiguration` `-protocolClasses` gets an ad blocking `NSURLProtocol` added.
+- `tweak/Tweak.m`: the tweak source. It has the ad blocking hooks (`AdsRequestPermitter -shouldRequestAds` returns NO, `DisplayAdBannerFeatureProvider -canRequestAdBanner` returns NO, ad blocking `NSURLProtocol` in `NSURLSessionConfiguration -protocolClasses`), the full catalogue hooks (see the menu section), the menu and its two entry points, and the sideload fixes.
 - `tweak/Makefile`, `tweak/scadblock.plist`: Theos tweak build files.
 - `codemagic.yaml`: builds `dist/scadblock.dylib` on Codemagic (mac_mini_m2).
 - `scripts/patch_ipa.py`: injects the dylib into a decrypted SoundCloud IPA:

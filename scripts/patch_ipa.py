@@ -65,8 +65,10 @@ def add_load_dylib(binary: bytes, path: str):
         raise ValueError("no free space in the load command area for a new LC_LOAD_DYLIB")
 
     # struct load_command { cmd, cmdsize }; struct dylib { name (lc_str offset), timestamp, current_version, compatibility_version }
-    command = struct.pack("<IIIIII", LC_LOAD_DYLIB, cmdsize, 24, 0, 0, 0)
-    command += path_bytes + b"\0" * (cmdsize - len(command))
+    command = struct.pack("<IIIIII", LC_LOAD_DYLIB, cmdsize, 24, 0, 0, 0) + path_bytes
+    command += b"\0" * (cmdsize - len(command))
+    if len(command) != cmdsize:
+        raise ValueError("bad LC_LOAD_DYLIB size")
 
     out = bytearray(binary)
     out[insert_at:insert_at + cmdsize] = command
@@ -86,7 +88,7 @@ def add_load_dylib(binary: bytes, path: str):
 
 
 def check_dylib(data: bytes):
-    magic, cputype, _cpusub, filetype, ncmds, _sizeofcmds = struct.unpack_from("<IiiIIII", data, 0)
+    magic, cputype, _cpusub, filetype, ncmds = struct.unpack_from("<IiiII", data, 0)
     if magic != 0xFEEDFACF or cputype != 0x0100000C or filetype != 6:
         raise ValueError("dylib is not an arm64 Mach-O dylib")
     off = 32

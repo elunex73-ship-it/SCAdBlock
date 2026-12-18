@@ -42,13 +42,13 @@ workflows:
           echo "iPhoneOS SDK $(xcrun --sdk iphoneos --show-sdk-version)"
           gmake -C tweak -j"$(sysctl -n hw.ncpu)"
           mkdir -p dist
-          if [ -f tweak/.theos/obj/scadblock.dylib ]; then
-            cp tweak/.theos/obj/scadblock.dylib dist/scadblock.dylib
-          else
-            find tweak/.theos -name scadblock.dylib -exec cp {} dist/scadblock.dylib \;
-          fi
+          found=$(find tweak/.theos -type f -name scadblock.dylib -not -path '*.dSYM/*' | head -n 1)
+          echo "built dylib: $found"
+          test -n "$found"
+          cp "$found" dist/scadblock.dylib
           test -f dist/scadblock.dylib
           ls -l dist/scadblock.dylib
+          file dist/scadblock.dylib
           shasum -a 256 dist/scadblock.dylib
 
     artifacts:

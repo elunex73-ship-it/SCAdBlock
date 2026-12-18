@@ -12,6 +12,20 @@ Target: SoundCloud 9.3.0 (`com.soundcloud.TouchApp`), arm64, iOS 18.5 or newer.
 
 Nothing from SoundCloud Go is unlocked.
 
+## Tweak menu
+
+Open the menu in one of two ways:
+
+1. Press and hold the Home button in the bottom-left corner of the tab bar (about 0.45 s).
+2. Open Messages with the icon on the top right. A "Ven's Tweak" button appears at the bottom of the Messages screen. Tap it.
+
+The menu is a sheet titled "Ven's Tweak" with one toggle: "Ad blocker". It is on by default. The setting is saved in `NSUserDefaults` under `ven.tweak.adblock.enabled`. When the toggle is off, the ad checks and the URL blocking step aside and the app behaves as before.
+
+How the two entry points work:
+
+- Long press: a `UILongPressGestureRecognizer` is added to the key window. If the touch point is in the left third of a `UITabBar`, or (for a custom SwiftUI tab bar) in the bottom-left corner of the screen, the menu opens.
+- Messages: a timer checks the visible texts of the key window for the Messages screen texts ("All messages", "Unread only", "Search message", "New message", ...). When they are found, a "Ven's Tweak" button is added to the window above the bottom safe area. It is removed when the Messages screen closes.
+
 ## Files
 
 - `tweak/Tweak.m`: the tweak source. It hooks three things:

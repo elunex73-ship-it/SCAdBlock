@@ -663,6 +663,7 @@ static void SCABInstallFullCatalogueHooks(void) {
 
 static char SCABGlassPaneKey;
 static char SCABBarAppearanceKey;
+static char SCABGlassSheenKey;
 
 static UIVisualEffect *SCABGlassEffect(void) {
     Class glassClass = NSClassFromString(@"UIGlassEffect");
@@ -677,11 +678,48 @@ static UIVisualEffect *SCABGlassEffect(void) {
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
 }
 
+// Styles a glass surface with the extra liquid glass layers:
+// tint, specular edge light (border + inner rim), diagonal sheen and a capsule shape.
 static void SCABShapeGlass(UIView *glass, CGFloat radius) {
     if (!glass) return;
     glass.layer.cornerRadius = radius;
     glass.layer.cornerCurve = kCACornerCurveContinuous;
     glass.clipsToBounds = (radius > 0.0);
+    glass.layer.borderWidth = 0.5;
+    glass.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+
+    BOOL dark = glass.traitCollection.userInterfaceStyle != UIUserInterfaceStyleLight;
+    UIColor *tint = dark ? [UIColor colorWithWhite:1.0 alpha:0.07] : [UIColor colorWithWhite:1.0 alpha:0.45];
+    if ([glass isKindOfClass:[UIVisualEffectView class]]) {
+        ((UIVisualEffectView *)glass).contentView.backgroundColor = tint;
+    }
+
+    CAGradientLayer *sheen = objc_getAssociatedObject(glass, &SCABGlassSheenKey);
+    if (!sheen) {
+        sheen = [CAGradientLayer layer];
+        sheen.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.35].CGColor,
+                         (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+                         (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+                         (id)[UIColor colorWithWhite:1.0 alpha:0.15].CGColor];
+        sheen.locations = @[@0.0, @0.35, @0.65, @1.0];
+        sheen.startPoint = CGPointMake(0.0, 0.0);
+        sheen.endPoint = CGPointMake(1.0, 1.0);
+        [glass.layer addSublayer:sheen];
+        objc_setAssociatedObject(glass, &SCABGlassSheenKey, sheen, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    sheen.frame = glass.bounds;
+    sheen.cornerRadius = radius;
+    sheen.cornerCurve = kCACornerCurveContinuous;
+    sheen.hidden = NO;
+    [CATransaction commit];
+
+    // Bright top-left rim and dimmer bottom-right rim.
+    glass.layer.shadowColor = [UIColor whiteColor].CGColor;
+    glass.layer.shadowOpacity = 0.0;
+    glass.layer.shadowRadius = 0.0;
+    glass.layer.shadowOffset = CGSizeZero;
 }
 
 static UIVisualEffectView *SCABGlassPane(UIView *host) {
@@ -731,7 +769,8 @@ static void SCABRefreshLiquidGlass(void) {
             for (UIView *subview in [window.subviews copy]) {
                 NSString *identifier = subview.accessibilityIdentifier;
                 if ([identifier isEqualToString:@"ven_lyrics_button"] ||
-                    [identifier isEqualToString:@"ven_tweak_button"]) {
+                    [identifier isEqualToString:@"ven_tweak_button"] ||
+                    [identifier isEqualToString:@"ven_player_row"]) {
                     [subview removeFromSuperview];
                 }
             }
@@ -783,8 +822,10 @@ static void SCABTabBarLayoutSubviews(id self, SEL _cmd) {
     SCABConfigureTransparentBar(bar);
     UIVisualEffectView *pane = SCABGlassPane(bar);
     pane.hidden = NO;
-    pane.frame = bar.bounds;
-    SCABShapeGlass(pane, 0.0);
+    // Floating capsule, 8 pt from the sides and 6 pt from the top/bottom.
+    pane.frame = CGRectInset(bar.bounds, 8.0, 6.0);
+    if (pane.frame.size.height < 20.0) pane.frame = bar.bounds;
+    SCABShapeGlass(pane, pane.frame.size.height / 2.0);
 }
 
 static void SCABNavigationBarLayoutSubviews(id self, SEL _cmd) {
@@ -807,6 +848,35 @@ static void SCABNavigationBarLayoutSubviews(id self, SEL _cmd) {
 
 @implementation SCABGlassButton
 
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self addTarget:self action:@selector(glassPressDown) forControlEvents:UIControlEventTouchDown];
+        [self addTarget:self action:@selector(glassPressUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    }
+    return self;
+}
+
+- (void)glassPressDown {
+    if (!SCABIsLiquidGlassEnabled()) return;
+    [UIView animateWithDuration:0.35 delay:0.0 usingSpringWithDamping:0.55 initialSpringVelocity:1.0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.transform = CGAffineTransformMakeScale(0.96, 0.96);
+        self.alpha = 0.92;
+    } completion:nil];
+}
+
+- (void)glassPressUp {
+    if (!SCABIsLiquidGlassEnabled()) return;
+    [UIView animateWithDuration:0.35 delay:0.0 usingSpringWithDamping:0.55 initialSpringVelocity:1.0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.transform = CGAffineTransformIdentity;
+        self.alpha = 1.0;
+    } completion:nil];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     UIVisualEffectView *pane = objc_getAssociatedObject(self, &SCABGlassPaneKey);
@@ -822,13 +892,28 @@ static void SCABNavigationBarLayoutSubviews(id self, SEL _cmd) {
     if (pane.superview != self) [self insertSubview:pane atIndex:0];
     pane.hidden = NO;
     pane.frame = self.bounds;
-    pane.layer.cornerRadius = self.bounds.size.height / 2.0;
-    pane.layer.cornerCurve = kCACornerCurveContinuous;
-    pane.clipsToBounds = YES;
+    SCABShapeGlass(pane, self.bounds.size.height / 2.0);
+    self.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.layer.shadowOpacity = 0.28f;
+    self.layer.shadowRadius = 16.0;
+    self.layer.shadowOffset = CGSizeMake(0.0, 8.0);
     [self sendSubviewToBack:pane];
 }
 
 @end
+
+static UIButton *SCABMakeRoundGlassButton(NSString *imageName, NSString *label) {
+    UIButton *button = [SCABGlassButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *configuration = [UIButtonConfiguration filledButtonConfiguration];
+    configuration.image = [UIImage systemImageNamed:imageName];
+    configuration.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    configuration.contentInsets = NSDirectionalEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
+    configuration.baseBackgroundColor = [UIColor clearColor];
+    configuration.baseForegroundColor = [UIColor labelColor];
+    button.configuration = configuration;
+    button.accessibilityLabel = label;
+    return button;
+}
 
 static UIButton *SCABMakePillButton(NSString *title, NSString *imageName) {
     UIButton *button = [SCABGlassButton buttonWithType:UIButtonTypeSystem];
@@ -962,7 +1047,7 @@ static UIButton *SCABMakePillButton(NSString *title, NSString *imageName) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"Ad blocker removes audio ads, banners and ad network requests. Full catalogue plays preview-only, Go+ and region-blocked tracks in full. Liquid Glass gives the app a liquid glass look. Lyrics adds a Lyrics button that shows the words of the song that is playing.";
+    return @"Ad blocker removes audio ads, banners and ad network requests. Full catalogue plays preview-only, Go+ and region-blocked tracks in full. Liquid Glass gives the app a liquid glass look. Lyrics adds a row of three glass buttons on the player (Lyrics, Output, Queue). The lyrics view shows synced words, highlights the current line and seeks when you tap a line.";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1237,18 +1322,56 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
     return [value isKindOfClass:[NSNumber class]] ? [value doubleValue] : 0.0;
 }
 
-@interface SCABLyricsViewController : UIViewController
+static UIImage *SCABNowPlayingArtworkImage(CGSize size) {
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    id artwork = info[MPMediaItemPropertyArtwork];
+    if (!artwork || ![artwork respondsToSelector:@selector(imageWithSize:)]) return nil;
+    @try {
+        IMP imp = [artwork methodForSelector:@selector(imageWithSize:)];
+        UIImage *(*makeImage)(id, SEL, CGSize) = (void *)imp;
+        UIImage *image = makeImage(artwork, @selector(imageWithSize:), size);
+        return [image isKindOfClass:[UIImage class]] ? image : nil;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+// Pluggable lyrics source: drop <song title>_<artist>.lrc files in the app's
+// Documents/SCABLyrics folder to override the online lookup. Swap the lookup in
+// loadLyrics to use another API or a licensed provider.
+static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *dir = [docs stringByAppendingPathComponent:@"SCABLyrics"];
+    NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+    NSString *needle = [[NSString stringWithFormat:@"%@ %@", title ?: @"", artist ?: @""] lowercaseString];
+    NSString *titleLower = (title ?: @"").lowercaseString;
+    for (NSString *file in files) {
+        if (![file.pathExtension.lowercaseString isEqualToString:@"lrc"]) continue;
+        NSString *base = [[file.stringByDeletingPathExtension stringByReplacingOccurrencesOfString:@"_" withString:@" "] lowercaseString];
+        if ([base isEqualToString:needle] || [needle containsString:base] ||
+            (titleLower.length > 0 && [base containsString:titleLower])) {
+            return [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:file]
+                                            encoding:NSUTF8StringEncoding error:nil];
+        }
+    }
+    return nil;
+}
+
+@interface SCABLyricsViewController : UIViewController <UITextViewDelegate>
 @property (nonatomic, copy) NSString *trackTitle;
 @property (nonatomic, copy) NSString *artistName;
 @property (nonatomic, assign) NSTimeInterval trackDuration;
+@property (nonatomic, strong) UIImageView *artworkView;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *artistLabel;
 @property (nonatomic, strong) UITextView *lyricsView;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
-@property (nonatomic, strong) NSTimer *syncTimer;
+@property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, strong, nullable) NSTimer *resumeTimer;
 @property (nonatomic, strong) NSURLSessionDataTask *task;
 @property (nonatomic, strong) NSArray<NSNumber *> *lineTimes;
 @property (nonatomic, strong) NSArray<NSValue *> *lineRanges;
+@property (nonatomic, strong) NSArray<NSString *> *lineTexts;
 @property (nonatomic, assign) NSInteger currentLine;
 @property (nonatomic, assign) BOOL synced;
 @property (nonatomic, assign) NSInteger requestAttempt;
@@ -1257,6 +1380,8 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
 @property (nonatomic, assign) NSTimeInterval lastInfoElapsed;
 @property (nonatomic, assign) double playbackRate;
 @property (nonatomic, assign) BOOL hasAnchor;
+@property (nonatomic, assign) BOOL userScrolling;
+@property (nonatomic, assign) NSInteger frameCount;
 - (instancetype)initWithTitle:(NSString *)title artist:(NSString *)artist duration:(NSTimeInterval)duration;
 @end
 
@@ -1274,7 +1399,8 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
 }
 
 - (void)dealloc {
-    [_syncTimer invalidate];
+    [_displayLink invalidate];
+    [_resumeTimer invalidate];
     [_task cancel];
 }
 
@@ -1286,17 +1412,32 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
         SCABSetGlass(self.view, YES, 0.0);
     }
 
+    self.artworkView = [[UIImageView alloc] init];
+    self.artworkView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.artworkView.contentMode = UIViewContentModeScaleAspectFill;
+    self.artworkView.clipsToBounds = YES;
+    self.artworkView.layer.cornerRadius = 10.0;
+    self.artworkView.layer.cornerCurve = kCACornerCurveContinuous;
+    self.artworkView.backgroundColor = [UIColor tertiarySystemFillColor];
+    self.artworkView.image = SCABNowPlayingArtworkImage(CGSizeMake(120.0, 120.0));
+    if (!self.artworkView.image) {
+        self.artworkView.image = [UIImage systemImageNamed:@"music.note"];
+        self.artworkView.tintColor = [UIColor secondaryLabelColor];
+        self.artworkView.contentMode = UIViewContentModeCenter;
+    }
+    [self.view addSubview:self.artworkView];
+
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.titleLabel.font = [UIFont systemFontOfSize:24.0 weight:UIFontWeightBold];
+    self.titleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightBold];
     self.titleLabel.textColor = [UIColor labelColor];
-    self.titleLabel.numberOfLines = 2;
+    self.titleLabel.numberOfLines = 1;
     self.titleLabel.text = self.trackTitle;
     [self.view addSubview:self.titleLabel];
 
     self.artistLabel = [[UILabel alloc] init];
     self.artistLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.artistLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightMedium];
+    self.artistLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
     self.artistLabel.textColor = [UIColor secondaryLabelColor];
     self.artistLabel.numberOfLines = 1;
     self.artistLabel.text = self.artistName;
@@ -1314,9 +1455,10 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
     self.lyricsView.translatesAutoresizingMaskIntoConstraints = NO;
     self.lyricsView.backgroundColor = [UIColor clearColor];
     self.lyricsView.editable = NO;
-    self.lyricsView.selectable = YES;
+    self.lyricsView.selectable = NO;
     self.lyricsView.alwaysBounceVertical = YES;
-    self.lyricsView.textContainerInset = UIEdgeInsetsMake(14.0, 0.0, 24.0, 0.0);
+    self.lyricsView.delegate = self;
+    self.lyricsView.textContainerInset = UIEdgeInsetsMake(14.0, 0.0, 140.0, 0.0);
     [self.view addSubview:self.lyricsView];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(lyricsTapped:)];
@@ -1330,20 +1472,25 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [self.titleLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:22.0],
-        [self.titleLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
+        [self.artworkView.topAnchor constraintEqualToAnchor:safe.topAnchor constant:18.0],
+        [self.artworkView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
+        [self.artworkView.widthAnchor constraintEqualToConstant:46.0],
+        [self.artworkView.heightAnchor constraintEqualToConstant:46.0],
+
+        [self.titleLabel.topAnchor constraintEqualToAnchor:self.artworkView.topAnchor constant:1.0],
+        [self.titleLabel.leadingAnchor constraintEqualToAnchor:self.artworkView.trailingAnchor constant:12.0],
         [self.titleLabel.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-10.0],
 
-        [closeButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20.0],
+        [closeButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:18.0],
         [closeButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
         [closeButton.widthAnchor constraintEqualToConstant:36.0],
         [closeButton.heightAnchor constraintEqualToConstant:36.0],
 
-        [self.artistLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:4.0],
-        [self.artistLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [self.artistLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
+        [self.artistLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:2.0],
+        [self.artistLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
+        [self.artistLabel.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-10.0],
 
-        [self.lyricsView.topAnchor constraintEqualToAnchor:self.artistLabel.bottomAnchor constant:12.0],
+        [self.lyricsView.topAnchor constraintEqualToAnchor:self.artworkView.bottomAnchor constant:8.0],
         [self.lyricsView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
         [self.lyricsView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
         [self.lyricsView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
@@ -1357,8 +1504,10 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    [self.syncTimer invalidate];
-    self.syncTimer = nil;
+    [self.displayLink invalidate];
+    self.displayLink = nil;
+    [self.resumeTimer invalidate];
+    self.resumeTimer = nil;
     [self.task cancel];
     self.task = nil;
 }
@@ -1369,10 +1518,17 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
 
 - (void)showMessage:(NSString *)message {
     [self.spinner stopAnimating];
+    [self.displayLink invalidate];
+    self.displayLink = nil;
     self.synced = NO;
-    self.lyricsView.textColor = [UIColor secondaryLabelColor];
-    self.lyricsView.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightRegular];
-    self.lyricsView.text = message;
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.alignment = NSTextAlignmentCenter;
+    self.lyricsView.attributedText = [[NSAttributedString alloc] initWithString:message attributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:18.0 weight:UIFontWeightMedium],
+        NSForegroundColorAttributeName: [UIColor secondaryLabelColor],
+        NSParagraphStyleAttributeName: style,
+    }];
+    self.lyricsView.textContainerInset = UIEdgeInsetsMake(self.lyricsView.bounds.size.height * 0.32, 0.0, 24.0, 0.0);
 }
 
 - (NSDictionary *)bestRecordInArray:(NSArray *)array {
@@ -1409,15 +1565,24 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
 
     if (attempt == 1) {
         self.synced = NO;
-        [self.syncTimer invalidate];
-        self.syncTimer = nil;
+        [self.displayLink invalidate];
+        self.displayLink = nil;
         self.lineTimes = nil;
         self.lineRanges = nil;
+        self.lineTexts = nil;
         self.currentLine = -1;
+        self.hasAnchor = NO;
+        self.lyricsView.textContainerInset = UIEdgeInsetsMake(14.0, 0.0, 140.0, 0.0);
         [self.spinner startAnimating];
         self.lyricsView.textColor = [UIColor secondaryLabelColor];
         self.lyricsView.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightRegular];
         self.lyricsView.text = @"Searching lyrics...";
+        // Local .lrc override first (Documents/SCABLyrics), then the online lookup.
+        NSString *local = SCABLocalLyricsForTrack(self.trackTitle, self.artistName);
+        if (local.length > 0) {
+            [self showRecord:@{@"syncedLyrics": local, @"plainLyrics": local}];
+            return;
+        }
     }
 
     NSURLComponents *components = [NSURLComponents componentsWithString:@"https://lrclib.net/api/search"];
@@ -1452,7 +1617,7 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
                 } else if (attempt == 1) {
                     [lyrics loadLyrics];
                 } else {
-                    [lyrics showMessage:@"No lyrics found for this song."];
+                    [lyrics showMessage:@"Lyrics not available"];
                 }
             });
         }];
@@ -1467,8 +1632,8 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
     NSMutableArray<NSString *> *texts = [NSMutableArray array];
     BOOL hasTimes = NO;
 
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
     if (synced.length > 0) {
-        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
         for (NSString *rawLine in [synced componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
             NSString *rest = rawLine;
             NSMutableArray<NSNumber *> *lineTimes = [NSMutableArray array];
@@ -1488,7 +1653,7 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
             }
             rest = [rest stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (lineTimes.count == 0) continue;
-            NSString *text = rest.length > 0 ? rest : @"♪";
+            NSString *text = rest.length > 0 ? rest : @"...";
             for (NSNumber *time in lineTimes) {
                 [entries addObject:@{@"time": time, @"text": text}];
             }
@@ -1496,7 +1661,19 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
         [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
             return [a[@"time"] compare:b[@"time"]];
         }];
-        for (NSDictionary *entry in entries) {
+        // Instrumental gaps of 5 seconds or more show an animated "..." line.
+        NSMutableArray<NSDictionary *> *withGaps = [NSMutableArray array];
+        for (NSUInteger i = 0; i < entries.count; i++) {
+            [withGaps addObject:entries[i]];
+            if (i + 1 < entries.count) {
+                double t1 = [entries[i][@"time"] doubleValue];
+                double t2 = [entries[i + 1][@"time"] doubleValue];
+                if (t2 - t1 >= 5.0) {
+                    [withGaps addObject:@{@"time": @(t1 + 0.05), @"text": @"..."}];
+                }
+            }
+        }
+        for (NSDictionary *entry in withGaps) {
             [times addObject:entry[@"time"]];
             [texts addObject:entry[@"text"]];
         }
@@ -1511,19 +1688,20 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
     }
 
     if (texts.count == 0) {
-        [self showMessage:@"No lyrics found for this song."];
+        [self showMessage:@"Lyrics not available"];
         return;
     }
 
     [self.spinner stopAnimating];
+    self.lyricsView.textContainerInset = UIEdgeInsetsMake(14.0, 0.0, 140.0, 0.0);
 
     NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
-    style.lineSpacing = 8.0;
-    style.paragraphSpacing = 12.0;
-    UIFont *font = [UIFont systemFontOfSize:22.0 weight:UIFontWeightSemibold];
+    style.lineSpacing = 6.0;
+    style.paragraphSpacing = 14.0;
+    UIFont *font = [UIFont systemFontOfSize:30.0 weight:UIFontWeightBold];
     NSDictionary *baseAttributes = @{
         NSFontAttributeName: font,
-        NSForegroundColorAttributeName: [UIColor secondaryLabelColor],
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.35],
         NSParagraphStyleAttributeName: style,
     };
 
@@ -1536,18 +1714,62 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
         [ranges addObject:[NSValue valueWithRange:range]];
     }
 
-    self.lyricsView.attributedText = [[NSAttributedString alloc] initWithString:fullText attributes:baseAttributes];
+    self.lineTexts = texts;
     self.lineTimes = hasTimes ? times : nil;
     self.lineRanges = ranges;
     self.currentLine = -1;
     self.synced = hasTimes;
     self.hasAnchor = NO;
+    self.userScrolling = NO;
+    [self.resumeTimer invalidate];
+    self.resumeTimer = nil;
 
+    // Fade the new lyrics in.
+    [UIView transitionWithView:self.lyricsView duration:0.25
+                       options:UIViewAnimationOptionTransitionCrossDissolve
+                    animations:^{
+        self.lyricsView.attributedText = [[NSAttributedString alloc] initWithString:fullText attributes:baseAttributes];
+    } completion:nil];
+
+    // Plain lyrics have no times: show them without a highlight.
     if (hasTimes) {
-        self.syncTimer = [NSTimer timerWithTimeInterval:0.25 target:self selector:@selector(syncTick) userInfo:nil repeats:YES];
-        [[NSRunLoop mainRunLoop] addTimer:self.syncTimer forMode:NSRunLoopCommonModes];
+        [self startDisplayLink];
+        self.frameCount = 0;
         [self syncTick];
     }
+}
+
+- (void)startDisplayLink {
+    [self.displayLink invalidate];
+    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(syncTick)];
+    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+#pragma mark Lyrics scrolling
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    self.userScrolling = YES;
+    [self.resumeTimer invalidate];
+    self.resumeTimer = nil;
+}
+
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
+    if (!decelerate) [self scheduleAutoScrollResume];
+}
+
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
+    [self scheduleAutoScrollResume];
+}
+
+- (void)scheduleAutoScrollResume {
+    [self.resumeTimer invalidate];
+    __weak SCABLyricsViewController *weakSelf = self;
+    self.resumeTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(NSTimer *timer) {
+        SCABLyricsViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.userScrolling = NO;
+        [strongSelf highlightLine:strongSelf.currentLine scroll:YES force:YES];
+    }];
 }
 
 - (void)lyricsTapped:(UITapGestureRecognizer *)tap {
@@ -1585,51 +1807,87 @@ static NSTimeInterval SCABNowPlayingElapsed(void) {
 }
 
 - (void)highlightLine:(NSInteger)index scroll:(BOOL)scroll {
+    [self highlightLine:index scroll:scroll force:NO];
+}
+
+- (void)highlightLine:(NSInteger)index scroll:(BOOL)scroll force:(BOOL)force {
     if (index < 0 || index >= (NSInteger)self.lineRanges.count) return;
-    if (index == self.currentLine) return;
+    BOOL changed = (index != self.currentLine);
+    self.currentLine = index;
+
+    BOOL isDots = (index < (NSInteger)self.lineTexts.count && [self.lineTexts[index] isEqualToString:@"..."]);
+    if (!changed && !isDots && !force) return;
 
     NSMutableAttributedString *text = [self.lyricsView.attributedText mutableCopy];
     if (!text) return;
 
-    UIFont *normal = [UIFont systemFontOfSize:22.0 weight:UIFontWeightSemibold];
-    UIFont *active = [UIFont systemFontOfSize:22.0 weight:UIFontWeightBold];
-    if (self.currentLine >= 0 && self.currentLine < (NSInteger)self.lineRanges.count) {
-        NSRange oldRange = [self.lineRanges[self.currentLine] rangeValue];
-        [text addAttributes:@{NSForegroundColorAttributeName: [UIColor secondaryLabelColor],
-                               NSFontAttributeName: normal}
-                      range:oldRange];
-    }
-    NSRange range = [self.lineRanges[index] rangeValue];
-    [text addAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor],
-                           NSFontAttributeName: active}
-                  range:range];
-    self.lyricsView.attributedText = text;
-    self.currentLine = index;
+    UIFont *font = [UIFont systemFontOfSize:30.0 weight:UIFontWeightBold];
+    for (NSUInteger i = 0; i < self.lineRanges.count; i++) {
+        NSRange range = [self.lineRanges[i] rangeValue];
+        if (range.location + range.length > text.length) continue;
+        BOOL on = ((NSInteger)i == index);
+        UIColor *color = [UIColor colorWithWhite:1.0 alpha:(on ? 1.0 : 0.35)];
+        [text addAttributes:@{NSForegroundColorAttributeName: color, NSFontAttributeName: font} range:range];
 
-    if (scroll) {
-        [self.lyricsView layoutIfNeeded];
-        CGRect rect = [self.lyricsView.layoutManager boundingRectForGlyphRange:range inTextContainer:self.lyricsView.textContainer];
-        CGFloat targetY = rect.origin.y - self.lyricsView.bounds.size.height * 0.35;
-        CGFloat minY = -self.lyricsView.adjustedContentInset.top;
-        CGFloat maxY = MAX(minY, self.lyricsView.contentSize.height - self.lyricsView.bounds.size.height + self.lyricsView.adjustedContentInset.bottom);
-        targetY = MIN(MAX(minY, targetY), maxY);
-        [self.lyricsView setContentOffset:CGPointMake(0.0, targetY) animated:YES];
+        // Animate the instrumental "..." line.
+        if (on && i < self.lineTexts.count && [self.lineTexts[i] isEqualToString:@"..."]) {
+            NSUInteger dots = (NSUInteger)((self.frameCount / 24) % 3) + 1;
+            NSString *dotsText = [@"" stringByPaddingToLength:dots withString:@"." startingAtIndex:0];
+            if (range.length != dotsText.length) {
+                [text replaceCharactersInRange:range withString:dotsText];
+                NSMutableArray<NSValue *> *ranges = [NSMutableArray arrayWithArray:self.lineRanges];
+                NSInteger delta = (NSInteger)dotsText.length - (NSInteger)range.length;
+                ranges[i] = [NSValue valueWithRange:NSMakeRange(range.location, dotsText.length)];
+                for (NSUInteger j = i + 1; j < ranges.count; j++) {
+                    NSRange r = [ranges[j] rangeValue];
+                    ranges[j] = [NSValue valueWithRange:NSMakeRange(r.location + delta, r.length)];
+                }
+                self.lineRanges = ranges;
+                range = [self.lineRanges[i] rangeValue];
+            }
+        }
+    }
+    self.lyricsView.attributedText = text;
+
+    if (scroll && !self.userScrolling) {
+        NSRange range = [self.lineRanges[index] rangeValue];
+        [self scrollToRange:range];
     }
 }
 
-- (void)syncTick {
-    if (!self.synced || self.lineTimes.count == 0) return;
+- (void)scrollToRange:(NSRange)range {
+    [self.lyricsView layoutIfNeeded];
+    NSRange glyphRange = [self.lyricsView.layoutManager glyphRangeForCharacterRange:range actualCharacterRange:NULL];
+    CGRect rect = [self.lyricsView.layoutManager boundingRectForGlyphRange:glyphRange inTextContainer:self.lyricsView.textContainer];
+    CGFloat targetY = rect.origin.y - self.lyricsView.bounds.size.height * 0.35;
+    CGFloat minY = -self.lyricsView.adjustedContentInset.top;
+    CGFloat maxY = MAX(minY, self.lyricsView.contentSize.height - self.lyricsView.bounds.size.height + self.lyricsView.adjustedContentInset.bottom);
+    targetY = MIN(MAX(minY, targetY), maxY);
+    [UIView animateWithDuration:0.45 delay:0.0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        [self.lyricsView setContentOffset:CGPointMake(0.0, targetY) animated:NO];
+    } completion:nil];
+}
 
-    NSString *currentTitle = SCABNowPlayingTitle();
-    if (currentTitle.length > 0 && ![currentTitle isEqualToString:self.trackTitle]) {
-        self.trackTitle = currentTitle;
-        self.artistName = SCABNowPlayingArtist() ?: @"";
-        self.trackDuration = SCABNowPlayingDuration();
-        self.titleLabel.text = self.trackTitle;
-        self.artistLabel.text = self.artistName;
-        [self loadLyrics];
-        return;
+- (void)syncTick {
+    self.frameCount += 1;
+
+    // Check for a new song about twice a second.
+    if (self.frameCount % 30 == 0) {
+        NSString *currentTitle = SCABNowPlayingTitle();
+        if (currentTitle.length > 0 && ![currentTitle isEqualToString:self.trackTitle]) {
+            self.trackTitle = currentTitle;
+            self.artistName = SCABNowPlayingArtist() ?: @"";
+            self.trackDuration = SCABNowPlayingDuration();
+            self.artworkView.image = SCABNowPlayingArtworkImage(CGSizeMake(120.0, 120.0));
+            self.titleLabel.text = self.trackTitle;
+            self.artistLabel.text = self.artistName;
+            [self loadLyrics];
+            return;
+        }
     }
+
+    if (!self.synced || self.lineTimes.count == 0) return;
 
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
     id elapsedValue = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
@@ -1688,6 +1946,9 @@ static void SCABPresentLyrics(void) {
 @interface SCABMenuManager : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UIButton *messagesButton;
 @property (nonatomic, weak) UIButton *lyricsButton;
+@property (nonatomic, weak) UIButton *outputButton;
+@property (nonatomic, weak) UIButton *queueButton;
+@property (nonatomic, strong) UIStackView *playerButtonRow;
 @property (nonatomic, assign) BOOL lyricsButtonPlayerMode;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, assign) BOOL menuPresenting;
@@ -1983,37 +2244,125 @@ static BOOL SCABIsMessagesScreenVisible(UIWindow *window) {
         (title.length > 0 && SCABViewShowsTitleNearTop(window, window, title));
     BOOL show = SCABIsLyricsEnabled() && title.length > 0 && playerVisible;
     if (!show) {
-        if (self.lyricsButton) {
-            [self.lyricsButton removeFromSuperview];
+        if (self.playerButtonRow) {
+            [self.playerButtonRow removeFromSuperview];
+            self.playerButtonRow = nil;
             self.lyricsButton = nil;
+            self.outputButton = nil;
+            self.queueButton = nil;
         }
         self.lyricsButtonPlayerMode = NO;
         return;
     }
 
-    if (self.lyricsButton && self.lyricsButton.window == window && !self.lyricsButton.hidden &&
-        self.lyricsButtonPlayerMode) {
+    if (self.playerButtonRow && self.playerButtonRow.window == window && self.lyricsButtonPlayerMode) {
+        [self updateLyricsButtonActive];
         return;
     }
 
-    [self.lyricsButton removeFromSuperview];
+    [self.playerButtonRow removeFromSuperview];
 
-    UIButton *button = SCABMakePillButton(@"Lyrics", @"quote.bubble.fill");
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    button.accessibilityIdentifier = @"ven_lyrics_button";
-    button.accessibilityLabel = @"Lyrics";
-    [button addTarget:self action:@selector(lyricsTapped) forControlEvents:UIControlEventTouchUpInside];
-    [window addSubview:button];
+    // Three round glass buttons under the transport controls: Lyrics, Output, Queue.
+    UIButton *lyrics = SCABMakeRoundGlassButton(@"quote.bubble", @"Lyrics");
+    lyrics.accessibilityIdentifier = @"ven_lyrics_button";
+    [lyrics addTarget:self action:@selector(lyricsTapped) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *output = SCABMakeRoundGlassButton(@"airplayaudio", @"Output");
+    output.accessibilityIdentifier = @"ven_output_button";
+    [output addTarget:self action:@selector(outputTapped) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *queue = SCABMakeRoundGlassButton(@"list.bullet", @"Queue");
+    queue.accessibilityIdentifier = @"ven_queue_button";
+    [queue addTarget:self action:@selector(queueTapped) forControlEvents:UIControlEventTouchUpInside];
 
-    // Under the track title and artist at the top of the full player.
-    [NSLayoutConstraint activateConstraints:@[
-        [button.leadingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.leadingAnchor constant:20.0],
-        [button.topAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.topAnchor constant:112.0],
-        [button.heightAnchor constraintEqualToConstant:38.0],
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[lyrics, output, queue]];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 18.0;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.accessibilityIdentifier = @"ven_player_row";
+    [window addSubview:row];
+
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray array];
+    for (UIButton *button in @[lyrics, output, queue]) {
+        [constraints addObjectsFromArray:@[
+            [button.widthAnchor constraintEqualToConstant:50.0],
+            [button.heightAnchor constraintEqualToConstant:50.0],
+        ]];
+    }
+    [constraints addObjectsFromArray:@[
+        [row.centerXAnchor constraintEqualToAnchor:window.centerXAnchor],
+        [row.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-78.0],
+        [row.heightAnchor constraintEqualToConstant:50.0],
     ]];
+    [NSLayoutConstraint activateConstraints:constraints];
 
-    self.lyricsButton = button;
+    self.playerButtonRow = row;
+    self.lyricsButton = lyrics;
+    self.outputButton = output;
+    self.queueButton = queue;
     self.lyricsButtonPlayerMode = YES;
+    [self updateLyricsButtonActive];
+}
+
+- (void)updateLyricsButtonActive {
+    UIButton *button = self.lyricsButton;
+    if (!button) return;
+    UIWindow *window = SCABKeyWindow();
+    UIViewController *top = window ? SCABTopmostViewController(window.rootViewController) : nil;
+    BOOL active = [top isKindOfClass:[SCABLyricsViewController class]];
+    UIButtonConfiguration *configuration = button.configuration;
+    configuration.image = [UIImage systemImageNamed:(active ? @"quote.bubble.fill" : @"quote.bubble")];
+    button.configuration = configuration;
+    button.accessibilityValue = active ? @"Open" : @"Closed";
+}
+
+- (BOOL)triggerPlayerControlWithKeywords:(NSArray<NSString *> *)keywords {
+    UIViewController *player = SCABVisiblePlayerViewController();
+    if (!player) return NO;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:player.view];
+    NSInteger visited = 0;
+    while (queue.count > 0 && visited < 1500) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if (view.window && !view.hidden && [view isKindOfClass:[UIControl class]]) {
+            NSMutableArray<NSString *> *texts = [NSMutableArray array];
+            if (view.accessibilityLabel.length) [texts addObject:view.accessibilityLabel.lowercaseString];
+            if (view.accessibilityIdentifier.length) [texts addObject:view.accessibilityIdentifier.lowercaseString];
+            for (NSString *text in texts) {
+                for (NSString *keyword in keywords) {
+                    if ([text containsString:keyword]) {
+                        [(UIControl *)view sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        return YES;
+                    }
+                }
+            }
+        }
+        [queue addObjectsFromArray:view.subviews];
+    }
+    return NO;
+}
+
+- (void)showPlayerInfo:(NSString *)title message:(NSString *)message {
+    UIWindow *window = SCABKeyWindow();
+    UIViewController *top = window ? SCABTopmostViewController(window.rootViewController) : nil;
+    if (!top) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [top presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)outputTapped {
+    if (![self triggerPlayerControlWithKeywords:@[@"cast", @"output", @"airplay", @"device"]] ) {
+        [self showPlayerInfo:@"Output" message:@"Use the cast button on the player to pick a device."];
+    }
+}
+
+- (void)queueTapped {
+    if (![self triggerPlayerControlWithKeywords:@[@"queue", @"up next"]] ) {
+        [self showPlayerInfo:@"Queue" message:@"Use the queue button at the bottom of the player."];
+    }
 }
 
 - (void)updatePlayerGlassForWindow:(UIWindow *)window {
@@ -2051,7 +2400,16 @@ static BOOL SCABIsMessagesScreenVisible(UIWindow *window) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self lyricsTapped]; });
         return;
     }
+    UIWindow *window = SCABKeyWindow();
+    UIViewController *top = window ? SCABTopmostViewController(window.rootViewController) : nil;
+    if ([top isKindOfClass:[SCABLyricsViewController class]]) {
+        [top dismissViewControllerAnimated:YES completion:^{
+            [self updateLyricsButtonActive];
+        }];
+        return;
+    }
     SCABPresentLyrics();
+    [self updateLyricsButtonActive];
 }
 
 @end

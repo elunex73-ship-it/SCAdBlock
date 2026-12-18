@@ -74,3 +74,15 @@ So the tweak adds the same kind of fixes as PSSoundcloud's sideload fixes:
 
 - The main binary is changed, so its old signature is no longer valid. SideStore signs the app again when it installs it, so the IPA is given as unsigned.
 - The tweak was not tested on a device. If SoundCloud changes or removes the hooked classes, ads come back until the tweak is updated.
+
+
+## Local lyrics (.lrc) and lyrics provider
+
+The lyrics lookup is pluggable:
+
+1. Local file first: if `Documents/SCABLyrics/` in the app's data container has an `.lrc` file whose name matches the song (for example `demo song one_demo artist.lrc`), the tweak uses it. Both synced (`[mm:ss.xx] line`) and plain text work.
+2. Online fallback: LRCLIB search (`https://lrclib.net/api/search`) by title and artist.
+
+To use another API or a licensed provider, replace the lookup inside `-[SCABLyricsViewController loadLyrics]` in `tweak/Tweak.m`. Pass the result to `showRecord:` with `syncedLyrics` (LRC text) or `plainLyrics`.
+
+Sample files for testing are in `lyrics/` (`demo_song_one_demo_artist.lrc`, `demo_song_two_demo_artist.lrc`). Copy them into the app's `Documents/SCABLyrics/` folder (Files app or a file tool) to try them.

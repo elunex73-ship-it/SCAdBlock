@@ -51,6 +51,17 @@ How the two entry points work:
 
 4. Install the IPA with SideStore. Delete SoundCloud fully before you install.
 
+## Sideload fixes
+
+SideStore signs the app again with a different bundle ID (for example `com.soundcloud.TouchApp.7F4YZLZDLK`) and without SoundCloud's app group and keychain entitlements. SoundCloud breaks under that:
+- It opens its Core Data database for writing only when its bundle ID is `com.soundcloud.TouchApp`. With any other bundle ID it opens a read-only copy, and on a fresh install the app crashes at startup inside `SCData`.
+
+So the tweak adds the same kind of fixes as PSSoundcloud's sideload fixes:
+- Bundle ID: `NSBundle` for the main bundle reports `com.soundcloud.TouchApp` to the app's code (`bundleIdentifier`, `objectForInfoDictionaryKey:`, `infoDictionary`, `bundleWithIdentifier:`). The installed app keeps its own bundle ID on the device.
+- App groups: `-[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]` returns `Library/SCABAppGroups/<group>` when the real group is not available. App group `NSUserDefaults` suites (`group.*`) are moved to `scab.group.*` so they never touch the missing group container.
+- Receipt: `appStoreReceiptURL` reports `receipt` instead of `sandboxReceipt`, so the app does not treat itself as a TestFlight build.
+- Keychain: `SecItemAdd`, `SecItemCopyMatching`, `SecItemUpdate` and `SecItemDelete` are rebound with fishhook. Items that ask for an access group the signed app does not have are moved to the keychain access group the app can use (found by a probe item at start).
+
 ## Notes
 
 - The main binary is changed, so its old signature is no longer valid. SideStore signs the app again when it installs it, so the IPA is given as unsigned.

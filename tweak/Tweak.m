@@ -1539,10 +1539,10 @@ static NSString *SCABTitleCore(NSString *text) {
         }
         if (depth == 0) [stripped appendFormat:@"%C", c];
     }
-    NSString *lower = stripped.lowercaseString;
-    NSRange feat = [lower rangeOfString:@" feat"];
-    if (feat.location != NSNotFound) stripped = [stripped substringToIndex:feat.location];
-    return SCABLettersAndDigits(stripped);
+    NSString *result = stripped;
+    NSRange feat = [result.lowercaseString rangeOfString:@" feat"];
+    if (feat.location != NSNotFound) result = [result substringToIndex:feat.location];
+    return SCABLettersAndDigits(result);
 }
 
 // First artist only.

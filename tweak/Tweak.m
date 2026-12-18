@@ -1224,8 +1224,112 @@ static BOOL SCABInvokeNumberSelector(id target, NSString *selectorName, double v
     return YES;
 }
 
+static double SCABDoubleProperty(id target, NSString *selectorName) {
+    SEL selector = NSSelectorFromString(selectorName);
+    if (!target || ![target respondsToSelector:selector]) return NAN;
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments != 2 || signature.methodReturnLength != sizeof(double)) return NAN;
+    NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+    invocation.target = target;
+    invocation.selector = selector;
+    [invocation invoke];
+    double value = 0.0;
+    [invocation getReturnValue:&value];
+    return value;
+}
+
+static BOOL SCABBoolProperty(id target, NSString *selectorName, BOOL fallback) {
+    SEL selector = NSSelectorFromString(selectorName);
+    if (!target || ![target respondsToSelector:selector]) return fallback;
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments != 2 || signature.methodReturnLength == 0) return fallback;
+    NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+    invocation.target = target;
+    invocation.selector = selector;
+    [invocation invoke];
+    unsigned char value = 0;
+    [invocation getReturnValue:&value];
+    return value != 0;
+}
+
+// SoundCloud keeps its PlayerItemService on the player view controller
+// (PlayQueueItemViewController, the parent of TrackPlayerViewController). It has
+// the real seek method (seekToProgress:) and the real playhead position.
+static id SCABPlayerItemServiceInController(UIViewController *controller) {
+    if (!controller) return nil;
+    @try {
+        id service = [controller valueForKey:@"playerItemService"];
+        if (service && [service respondsToSelector:NSSelectorFromString(@"seekToProgress:")]) return service;
+    } @catch (__unused NSException *exception) {
+    }
+    return nil;
+}
+
+// Adds view controllers that are held in ivars (for example the page view
+// controller that holds TrackPlayerViewController).
+static void SCABAddControllerIvars(UIViewController *controller, NSMutableArray *queue) {
+    if (!controller) return;
+    for (Class cls = [controller class]; cls; cls = class_getSuperclass(cls)) {
+        if (cls == [UIViewController class] || cls == [UIResponder class] || cls == [NSObject class]) break;
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        if (!ivars) continue;
+        for (unsigned int i = 0; i < count; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type || type[0] != '@') continue;
+            id value = nil;
+            @try {
+                value = object_getIvar(controller, ivars[i]);
+            } @catch (__unused NSException *exception) {
+                value = nil;
+            }
+            if ([value isKindOfClass:[UIViewController class]] && value != controller) [queue addObject:value];
+        }
+        free(ivars);
+    }
+}
+
+static id SCABFindPlayerItemService(void) {
+    if (![NSThread isMainThread]) return nil;
+    UIWindow *window = SCABKeyWindow();
+    UIViewController *root = window ? window.rootViewController : nil;
+    if (!root) return nil;
+
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
+    NSMutableSet *seen = [NSMutableSet set];
+    NSInteger visited = 0;
+    while (queue.count > 0 && visited < 500) {
+        UIViewController *controller = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if ([seen containsObject:controller]) continue;
+        [seen addObject:controller];
+
+        id service = SCABPlayerItemServiceInController(controller);
+        if (service) return service;
+
+        if (controller.presentedViewController) [queue addObject:controller.presentedViewController];
+        for (UIViewController *child in controller.childViewControllers) [queue addObject:child];
+        SCABAddControllerIvars(controller, queue);
+    }
+    return nil;
+}
+
 static void SCABSeekToTime(NSTimeInterval time) {
     if (time < 0.0) time = 0.0;
+
+    // Best path: the player's own PlayerItemService. seekToProgress: takes 0..1.
+    id service = SCABFindPlayerItemService();
+    if (service) {
+        double duration = SCABDoubleProperty(service, @"playableDuration");
+        if (!(duration > 0.5)) duration = SCABDoubleProperty(service, @"fullDuration");
+        if (!(duration > 0.5)) duration = SCABNowPlayingDuration();
+        if (duration > 0.5) {
+            double progress = MIN(1.0, MAX(0.0, time / duration));
+            if (SCABInvokeNumberSelector(service, @"seekToProgress:", progress)) return;
+        }
+    }
+
     NSTimeInterval duration = SCABNowPlayingDuration();
 
     id playerController = SCABVisiblePlayerViewController();
@@ -1357,7 +1461,103 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
     return nil;
 }
 
-@interface SCABLyricsViewController : UIViewController <UITextViewDelegate>
+// [mm:ss], [mm:ss.xx] or [mm:ss:xx]. Returns NO for LRC tags like [ar:...].
+static BOOL SCABParseTimestampTag(NSString *tag, double *outTime) {
+    if (!outTime) return NO;
+    NSArray<NSString *> *parts = [tag componentsSeparatedByString:@":"];
+    if (parts.count < 2 || parts.count > 3) return NO;
+    NSString *minutes = parts[0];
+    if (minutes.length == 0) return NO;
+    for (NSUInteger i = 0; i < minutes.length; i++) {
+        unichar c = [minutes characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    NSString *seconds = parts[1];
+    if (seconds.length == 0) return NO;
+    BOOL hasDigit = NO;
+    NSInteger dots = 0;
+    for (NSUInteger i = 0; i < seconds.length; i++) {
+        unichar c = [seconds characterAtIndex:i];
+        if (c >= '0' && c <= '9') {
+            hasDigit = YES;
+            continue;
+        }
+        if (c == '.') {
+            dots++;
+            continue;
+        }
+        return NO;
+    }
+    if (!hasDigit || dots > 1) return NO;
+    double value = minutes.doubleValue * 60.0 + seconds.doubleValue;
+    if (parts.count == 3) {
+        NSString *fraction = parts[2];
+        if (fraction.length == 0) return NO;
+        for (NSUInteger i = 0; i < fraction.length; i++) {
+            unichar c = [fraction characterAtIndex:i];
+            if (c < '0' || c > '9') return NO;
+        }
+        value += fraction.doubleValue / pow(10.0, (double)fraction.length);
+    }
+    if (value < 0.0) return NO;
+    *outTime = value;
+    return YES;
+}
+
+// Lowercase letters and digits only, single spaces between words.
+static NSString *SCABLettersAndDigits(NSString *text) {
+    NSString *lower = text.lowercaseString ?: @"";
+    NSMutableString *out = [NSMutableString string];
+    BOOL pendingSpace = NO;
+    for (NSUInteger i = 0; i < lower.length; i++) {
+        unichar c = [lower characterAtIndex:i];
+        if ([[NSCharacterSet alphanumericCharacterSet] characterIsMember:c]) {
+            if (pendingSpace && out.length > 0) [out appendString:@" "];
+            pendingSpace = NO;
+            [out appendFormat:@"%C", c];
+        } else if ([[NSCharacterSet whitespaceCharacterSet] characterIsMember:c]) {
+            pendingSpace = YES;
+        }
+    }
+    return out;
+}
+
+// Song title without (brackets) and without a "feat ..." part.
+static NSString *SCABTitleCore(NSString *text) {
+    if (text.length == 0) return @"";
+    NSMutableString *stripped = [NSMutableString string];
+    NSInteger depth = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c == '(' || c == '[' || c == '{') {
+            depth++;
+            continue;
+        }
+        if (c == ')' || c == ']' || c == '}') {
+            if (depth > 0) depth--;
+            continue;
+        }
+        if (depth == 0) [stripped appendFormat:@"%C", c];
+    }
+    NSString *lower = stripped.lowercaseString;
+    NSRange feat = [lower rangeOfString:@" feat"];
+    if (feat.location != NSNotFound) stripped = [stripped substringToIndex:feat.location];
+    return SCABLettersAndDigits(stripped);
+}
+
+// First artist only.
+static NSString *SCABArtistCore(NSString *text) {
+    NSString *lower = text.lowercaseString ?: @"";
+    NSRange feat = [lower rangeOfString:@" feat"];
+    if (feat.location != NSNotFound) lower = [lower substringToIndex:feat.location];
+    NSRange ft = [lower rangeOfString:@" ft."];
+    if (ft.location != NSNotFound) lower = [lower substringToIndex:ft.location];
+    NSRange comma = [lower rangeOfString:@","];
+    if (comma.location != NSNotFound) lower = [lower substringToIndex:comma.location];
+    return SCABLettersAndDigits(lower);
+}
+
+@interface SCABLyricsViewController : UIViewController <UITextViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, copy) NSString *trackTitle;
 @property (nonatomic, copy) NSString *artistName;
 @property (nonatomic, assign) NSTimeInterval trackDuration;
@@ -1382,6 +1582,9 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
 @property (nonatomic, assign) BOOL hasAnchor;
 @property (nonatomic, assign) BOOL userScrolling;
 @property (nonatomic, assign) NSInteger frameCount;
+@property (nonatomic, weak) id playerItemService;
+@property (nonatomic, assign) NSTimeInterval seekTargetTime;
+@property (nonatomic, assign) NSTimeInterval seekHoldUntil;
 - (instancetype)initWithTitle:(NSString *)title artist:(NSString *)artist duration:(NSTimeInterval)duration;
 @end
 
@@ -1463,6 +1666,7 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(lyricsTapped:)];
     tap.cancelsTouchesInView = NO;
+    tap.delegate = self;
     [self.lyricsView addGestureRecognizer:tap];
 
     self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
@@ -1516,6 +1720,11 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
+}
+
 - (void)showMessage:(NSString *)message {
     [self.spinner stopAnimating];
     [self.displayLink invalidate];
@@ -1531,25 +1740,57 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
     self.lyricsView.textContainerInset = UIEdgeInsetsMake(self.lyricsView.bounds.size.height * 0.32, 0.0, 24.0, 0.0);
 }
 
+- (double)scoreForRecord:(NSDictionary *)record {
+    NSString *synced = [record[@"syncedLyrics"] isKindOfClass:[NSString class]] ? record[@"syncedLyrics"] : nil;
+    NSString *plain = [record[@"plainLyrics"] isKindOfClass:[NSString class]] ? record[@"plainLyrics"] : nil;
+    if (synced.length == 0 && plain.length == 0) return -1.0;
+
+    double score = synced.length > 0 ? 10.0 : 0.0;
+
+    // Duration close to the playing track is a strong sign of the right version.
+    id value = record[@"duration"];
+    if (self.trackDuration > 0.5 && [value isKindOfClass:[NSNumber class]]) {
+        double diff = fabs([value doubleValue] - self.trackDuration);
+        if (diff <= 1.0) score += 5.0;
+        else if (diff <= 3.0) score += 4.0;
+        else if (diff <= 6.0) score += 2.0;
+        else if (diff > 15.0) score -= 4.0;
+    }
+
+    // The title must match. A wrong title (a remix, a cover, a different song)
+    // is rejected so it cannot win on duration alone.
+    NSString *wantedTitle = SCABTitleCore(self.trackTitle);
+    id nameValue = record[@"trackName"];
+    if (wantedTitle.length > 0 && [nameValue isKindOfClass:[NSString class]]) {
+        NSString *foundTitle = SCABTitleCore((NSString *)nameValue);
+        if (foundTitle.length > 0) {
+            if ([foundTitle isEqualToString:wantedTitle]) score += 4.0;
+            else if ([foundTitle containsString:wantedTitle] || [wantedTitle containsString:foundTitle]) score += 2.0;
+            else score -= 20.0;
+        }
+    }
+
+    NSString *wantedArtist = SCABArtistCore(self.artistName);
+    id artistValue = record[@"artistName"];
+    if (wantedArtist.length > 0 && [artistValue isKindOfClass:[NSString class]]) {
+        NSString *foundArtist = SCABArtistCore((NSString *)artistValue);
+        if (foundArtist.length > 0) {
+            if ([foundArtist isEqualToString:wantedArtist]) score += 3.0;
+            else if ([foundArtist containsString:wantedArtist] || [wantedArtist containsString:foundArtist]) score += 1.5;
+            else score -= 1.0;
+        }
+    }
+    return score;
+}
+
 - (NSDictionary *)bestRecordInArray:(NSArray *)array {
     NSDictionary *best = nil;
-    double bestScore = -1.0;
+    double bestScore = 3.0;
     for (id item in array) {
         if (![item isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *record = (NSDictionary *)item;
         if ([record[@"instrumental"] boolValue]) continue;
-        NSString *synced = [record[@"syncedLyrics"] isKindOfClass:[NSString class]] ? record[@"syncedLyrics"] : nil;
-        NSString *plain = [record[@"plainLyrics"] isKindOfClass:[NSString class]] ? record[@"plainLyrics"] : nil;
-        if (synced.length == 0 && plain.length == 0) continue;
-
-        double score = synced.length > 0 ? 10.0 : 0.0;
-        if (self.trackDuration > 0.0) {
-            id value = record[@"duration"];
-            if ([value isKindOfClass:[NSNumber class]]) {
-                double diff = fabs([value doubleValue] - self.trackDuration);
-                score += MAX(0.0, 5.0 - diff);
-            }
-        }
+        double score = [self scoreForRecord:record];
         if (score > bestScore) {
             bestScore = score;
             best = record;
@@ -1572,6 +1813,8 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
         self.lineTexts = nil;
         self.currentLine = -1;
         self.hasAnchor = NO;
+        self.playerItemService = nil;
+        self.seekHoldUntil = 0.0;
         self.lyricsView.textContainerInset = UIEdgeInsetsMake(14.0, 0.0, 140.0, 0.0);
         [self.spinner startAnimating];
         self.lyricsView.textColor = [UIColor secondaryLabelColor];
@@ -1633,6 +1876,7 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
     BOOL hasTimes = NO;
 
     NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    double offsetSeconds = 0.0;
     if (synced.length > 0) {
         for (NSString *rawLine in [synced componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
             NSString *rest = rawLine;
@@ -1640,14 +1884,16 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
             while (rest.length > 0 && [rest hasPrefix:@"["]) {
                 NSRange close = [rest rangeOfString:@"]"];
                 if (close.location == NSNotFound) break;
-                NSString *tag = [rest substringWithRange:NSMakeRange(1, close.location - 1)];
-                NSArray<NSString *> *parts = [tag componentsSeparatedByString:@":"];
-                if (parts.count >= 2) {
-                    double minutes = [parts[0] doubleValue];
-                    double seconds = [parts[1] doubleValue];
-                    if (minutes >= 0.0 && seconds >= 0.0) {
-                        [lineTimes addObject:@(minutes * 60.0 + seconds)];
-                    }
+                NSString *tag = [[rest substringWithRange:NSMakeRange(1, close.location - 1)]
+                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                NSString *lowerTag = tag.lowercaseString;
+                if ([lowerTag hasPrefix:@"offset:"]) {
+                    // LRC offset tag, in milliseconds. Positive moves the lyrics later.
+                    double value = [[lowerTag substringFromIndex:7] doubleValue];
+                    if (!isnan(value)) offsetSeconds = value / 1000.0;
+                } else {
+                    double stamp = 0.0;
+                    if (SCABParseTimestampTag(tag, &stamp)) [lineTimes addObject:@(stamp)];
                 }
                 rest = [rest substringFromIndex:NSMaxRange(close)];
             }
@@ -1661,15 +1907,21 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
         [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
             return [a[@"time"] compare:b[@"time"]];
         }];
-        // Instrumental gaps of 5 seconds or more show an animated "..." line.
+        // Instrumental gaps of 5 seconds or more: the line stays for a while,
+        // then an animated "..." line fills the gap.
         NSMutableArray<NSDictionary *> *withGaps = [NSMutableArray array];
         for (NSUInteger i = 0; i < entries.count; i++) {
-            [withGaps addObject:entries[i]];
-            if (i + 1 < entries.count) {
-                double t1 = [entries[i][@"time"] doubleValue];
-                double t2 = [entries[i + 1][@"time"] doubleValue];
+            NSDictionary *entry = entries[i];
+            NSString *entryText = entry[@"text"];
+            double entryTime = [entry[@"time"] doubleValue] + offsetSeconds;
+            if (entryTime < 0.0) entryTime = 0.0;
+            [withGaps addObject:@{@"time": @(entryTime), @"text": entryText}];
+            if (i + 1 < entries.count && ![entryText isEqualToString:@"..."]) {
+                double t1 = entryTime;
+                double t2 = [entries[i + 1][@"time"] doubleValue] + offsetSeconds;
                 if (t2 - t1 >= 5.0) {
-                    [withGaps addObject:@{@"time": @(t1 + 0.05), @"text": @"..."}];
+                    double dotsTime = t1 + MIN(2.5, (t2 - t1) * 0.5);
+                    [withGaps addObject:@{@"time": @(dotsTime), @"text": @"..."}];
                 }
             }
         }
@@ -1721,6 +1973,7 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
     self.synced = hasTimes;
     self.hasAnchor = NO;
     self.userScrolling = NO;
+    self.seekHoldUntil = 0.0;
     [self.resumeTimer invalidate];
     self.resumeTimer = nil;
 
@@ -1772,97 +2025,149 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
     }];
 }
 
-- (void)lyricsTapped:(UITapGestureRecognizer *)tap {
-    if (!self.synced || self.lineTimes.count == 0 || self.lineRanges.count == 0) return;
-    CGPoint point = [tap locationInView:self.lyricsView];
-    point.x -= self.lyricsView.textContainerInset.left + self.lyricsView.textContainer.lineFragmentPadding;
-    point.y -= self.lyricsView.textContainerInset.top;
+- (NSInteger)lineIndexAtPoint:(CGPoint)point {
+    NSTextStorage *storage = self.lyricsView.textStorage;
+    if (!storage || storage.length == 0) return -1;
 
     // Find the lyric line whose drawn box contains the tap.
-    NSInteger tappedLine = -1;
-    for (NSUInteger i = 0; i < self.lineRanges.count; i++) {
-        NSRange range = [self.lineRanges[i] rangeValue];
-        NSRange glyphRange = [self.lyricsView.layoutManager glyphRangeForCharacterRange:range actualCharacterRange:NULL];
-        CGRect rect = [self.lyricsView.layoutManager boundingRectForGlyphRange:glyphRange inTextContainer:self.lyricsView.textContainer];
-        if (point.y >= rect.origin.y - 8.0 && point.y <= CGRectGetMaxY(rect) + 8.0) {
-            tappedLine = (NSInteger)i;
-            break;
+    NSLayoutManager *layoutManager = self.lyricsView.layoutManager;
+    NSTextContainer *textContainer = self.lyricsView.textContainer;
+    if (layoutManager && textContainer) {
+        CGPoint local = point;
+        local.x -= self.lyricsView.textContainerInset.left + textContainer.lineFragmentPadding;
+        local.y -= self.lyricsView.textContainerInset.top;
+        for (NSUInteger i = 0; i < self.lineRanges.count; i++) {
+            NSRange range = [self.lineRanges[i] rangeValue];
+            if (range.location + range.length > storage.length) continue;
+            NSRange glyphRange = [layoutManager glyphRangeForCharacterRange:range actualCharacterRange:NULL];
+            if (glyphRange.length == 0) continue;
+            CGRect rect = [layoutManager boundingRectForGlyphRange:glyphRange inTextContainer:textContainer];
+            if (local.y >= CGRectGetMinY(rect) - 10.0 && local.y <= CGRectGetMaxY(rect) + 10.0) {
+                return (NSInteger)i;
+            }
         }
     }
-    if (tappedLine < 0) return;
-    if (tappedLine >= (NSInteger)self.lineTimes.count) return;
+
+    // TextKit 2 fallback: map the point to the nearest character.
+    UITextPosition *position = [self.lyricsView closestPositionToPoint:point];
+    if (position) {
+        NSInteger offset = [self.lyricsView offsetFromPosition:self.lyricsView.beginningOfDocument toPosition:position];
+        for (NSUInteger i = 0; i < self.lineRanges.count; i++) {
+            NSRange range = [self.lineRanges[i] rangeValue];
+            if (offset >= (NSInteger)range.location && offset <= (NSInteger)(range.location + range.length)) {
+                return (NSInteger)i;
+            }
+        }
+    }
+    return -1;
+}
+
+- (void)lyricsTapped:(UITapGestureRecognizer *)tap {
+    if (!self.synced || self.lineTimes.count == 0 || self.lineRanges.count == 0) return;
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+
+    CGPoint point = [tap locationInView:self.lyricsView];
+    NSInteger tappedLine = [self lineIndexAtPoint:point];
+    if (tappedLine < 0 || tappedLine >= (NSInteger)self.lineTimes.count) return;
 
     NSTimeInterval time = [self.lineTimes[tappedLine] doubleValue];
     SCABSeekToTime(time);
 
-    // Move the highlight now, before the player reports its new time.
+    // Move the highlight now. Hold it for a moment so the old playhead value
+    // from the app does not pull it back before the seek lands.
+    self.seekTargetTime = time;
+    self.seekHoldUntil = CACurrentMediaTime() + 1.2;
     self.baseElapsed = time;
     self.baseTimestamp = CACurrentMediaTime();
     self.lastInfoElapsed = time;
     self.playbackRate = 1.0;
     self.hasAnchor = YES;
-    if (tappedLine != self.currentLine) {
-        [self highlightLine:tappedLine scroll:YES];
-    }
+    [self highlightLine:tappedLine scroll:YES force:YES];
+}
+
+- (BOOL)isDotsLine:(NSInteger)index {
+    return index >= 0 && index < (NSInteger)self.lineTexts.count && [self.lineTexts[index] isEqualToString:@"..."];
 }
 
 - (void)highlightLine:(NSInteger)index scroll:(BOOL)scroll {
     [self highlightLine:index scroll:scroll force:NO];
 }
 
+// Only the attributes of the changed lines are updated. The text itself is never
+// replaced here, so the scroll position and the layout stay stable.
 - (void)highlightLine:(NSInteger)index scroll:(BOOL)scroll force:(BOOL)force {
     if (index < 0 || index >= (NSInteger)self.lineRanges.count) return;
-    BOOL changed = (index != self.currentLine);
+    NSInteger previous = self.currentLine;
+    BOOL changed = (index != previous);
     self.currentLine = index;
-
-    BOOL isDots = (index < (NSInteger)self.lineTexts.count && [self.lineTexts[index] isEqualToString:@"..."]);
+    BOOL isDots = [self isDotsLine:index];
     if (!changed && !isDots && !force) return;
 
-    NSMutableAttributedString *text = [self.lyricsView.attributedText mutableCopy];
-    if (!text) return;
+    NSTextStorage *storage = self.lyricsView.textStorage;
+    if (!storage) return;
 
     UIFont *font = [UIFont systemFontOfSize:30.0 weight:UIFontWeightBold];
-    for (NSUInteger i = 0; i < self.lineRanges.count; i++) {
-        NSRange range = [self.lineRanges[i] rangeValue];
-        if (range.location + range.length > text.length) continue;
-        BOOL on = ((NSInteger)i == index);
-        UIColor *color = [UIColor colorWithWhite:1.0 alpha:(on ? 1.0 : 0.35)];
-        [text addAttributes:@{NSForegroundColorAttributeName: color, NSFontAttributeName: font} range:range];
-
-        // Animate the instrumental "..." line.
-        if (on && i < self.lineTexts.count && [self.lineTexts[i] isEqualToString:@"..."]) {
-            NSUInteger dots = (NSUInteger)((self.frameCount / 24) % 3) + 1;
-            NSString *dotsText = [@"" stringByPaddingToLength:dots withString:@"." startingAtIndex:0];
-            if (range.length != dotsText.length) {
-                [text replaceCharactersInRange:range withString:dotsText];
-                NSMutableArray<NSValue *> *ranges = [NSMutableArray arrayWithArray:self.lineRanges];
-                NSInteger delta = (NSInteger)dotsText.length - (NSInteger)range.length;
-                ranges[i] = [NSValue valueWithRange:NSMakeRange(range.location, dotsText.length)];
-                for (NSUInteger j = i + 1; j < ranges.count; j++) {
-                    NSRange r = [ranges[j] rangeValue];
-                    ranges[j] = [NSValue valueWithRange:NSMakeRange(r.location + delta, r.length)];
-                }
-                self.lineRanges = ranges;
-                range = [self.lineRanges[i] rangeValue];
-            }
+    [storage beginEditing];
+    if (changed && previous >= 0 && previous < (NSInteger)self.lineRanges.count) {
+        NSRange oldRange = [self.lineRanges[previous] rangeValue];
+        if (oldRange.location + oldRange.length <= storage.length) {
+            [storage addAttributes:@{
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.35],
+                NSFontAttributeName: font,
+            } range:oldRange];
         }
     }
-    self.lyricsView.attributedText = text;
+    NSRange range = [self.lineRanges[index] rangeValue];
+    if (range.location + range.length <= storage.length) {
+        [storage addAttributes:@{
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:1.0],
+            NSFontAttributeName: font,
+        } range:range];
+    }
+    [storage endEditing];
 
-    if (scroll && !self.userScrolling) {
-        NSRange range = [self.lineRanges[index] rangeValue];
-        [self scrollToRange:range];
+    if (isDots) [self updateDotsForLine:index];
+
+    if (scroll && !self.userScrolling && (changed || force)) {
+        [self scrollToRange:[self.lineRanges[index] rangeValue]];
     }
 }
 
+// The "..." line keeps its three characters; only their brightness moves, in a
+// smooth wave, one step per frame.
+- (void)updateDotsForLine:(NSInteger)index {
+    if (![self isDotsLine:index]) return;
+    NSRange range = [self.lineRanges[index] rangeValue];
+    NSTextStorage *storage = self.lyricsView.textStorage;
+    if (!storage || range.location + 3 > storage.length) return;
+    double phase = CACurrentMediaTime() * 2.4;
+    [storage beginEditing];
+    for (NSUInteger k = 0; k < 3; k++) {
+        double wave = 0.5 + 0.5 * cos(phase - (double)k * 0.9);
+        CGFloat alpha = 0.25 + 0.75 * wave * wave;
+        [storage addAttribute:NSForegroundColorAttributeName
+                        value:[UIColor colorWithWhite:1.0 alpha:alpha]
+                        range:NSMakeRange(range.location + k, 1)];
+    }
+    [storage endEditing];
+}
+
 - (void)scrollToRange:(NSRange)range {
+    NSTextStorage *storage = self.lyricsView.textStorage;
+    if (!storage || range.location + range.length > storage.length) return;
+    NSLayoutManager *layoutManager = self.lyricsView.layoutManager;
+    NSTextContainer *textContainer = self.lyricsView.textContainer;
+    if (!layoutManager || !textContainer) return;
     [self.lyricsView layoutIfNeeded];
-    NSRange glyphRange = [self.lyricsView.layoutManager glyphRangeForCharacterRange:range actualCharacterRange:NULL];
-    CGRect rect = [self.lyricsView.layoutManager boundingRectForGlyphRange:glyphRange inTextContainer:self.lyricsView.textContainer];
+    NSRange glyphRange = [layoutManager glyphRangeForCharacterRange:range actualCharacterRange:NULL];
+    if (glyphRange.length == 0) return;
+    CGRect rect = [layoutManager boundingRectForGlyphRange:glyphRange inTextContainer:textContainer];
+    rect.origin.y += self.lyricsView.textContainerInset.top;
     CGFloat targetY = rect.origin.y - self.lyricsView.bounds.size.height * 0.35;
     CGFloat minY = -self.lyricsView.adjustedContentInset.top;
     CGFloat maxY = MAX(minY, self.lyricsView.contentSize.height - self.lyricsView.bounds.size.height + self.lyricsView.adjustedContentInset.bottom);
     targetY = MIN(MAX(minY, targetY), maxY);
+    if (fabs(self.lyricsView.contentOffset.y - targetY) < 1.0) return;
     [UIView animateWithDuration:0.45 delay:0.0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut
                      animations:^{
         [self.lyricsView setContentOffset:CGPointMake(0.0, targetY) animated:NO];
@@ -1872,8 +2177,9 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
 - (void)syncTick {
     self.frameCount += 1;
 
-    // Check for a new song about twice a second.
+    // Check for a new song about twice a second, and refresh the player service.
     if (self.frameCount % 30 == 0) {
+        if (!self.playerItemService) self.playerItemService = SCABFindPlayerItemService();
         NSString *currentTitle = SCABNowPlayingTitle();
         if (currentTitle.length > 0 && ![currentTitle isEqualToString:self.trackTitle]) {
             self.trackTitle = currentTitle;
@@ -1896,6 +2202,11 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
     double rate = [rateValue isKindOfClass:[NSNumber class]] ? [rateValue doubleValue] : 1.0;
     NSTimeInterval now = CACurrentMediaTime();
 
+    // Ask the player itself whether the song is playing. This keeps the lyrics
+    // still when the song is paused, even if the now playing info is out of date.
+    id service = self.playerItemService;
+    if (service && !SCABBoolProperty(service, @"isPlaying", YES)) rate = 0.0;
+
     if (!self.hasAnchor || fabs(infoElapsed - self.lastInfoElapsed) > 0.05 || fabs(rate - self.playbackRate) > 0.001) {
         self.baseElapsed = infoElapsed;
         self.baseTimestamp = now;
@@ -1904,6 +2215,29 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
         self.hasAnchor = YES;
     }
     NSTimeInterval elapsed = self.baseElapsed + (now - self.baseTimestamp) * self.playbackRate;
+
+    // Use the exact playhead from the player when it agrees with the estimate.
+    // currentProgress may be 0..1 (a fraction) or seconds; try both.
+    if (service) {
+        double progress = SCABDoubleProperty(service, @"currentProgress");
+        if (!isnan(progress) && progress >= 0.0) {
+            double duration = SCABNowPlayingDuration();
+            double asSeconds = progress;
+            double asFraction = duration > 1.0 ? progress * duration : -1.0;
+            if (fabs(asSeconds - elapsed) <= 1.5) {
+                elapsed = asSeconds;
+            } else if (asFraction >= 0.0 && fabs(asFraction - elapsed) <= 1.5) {
+                elapsed = asFraction;
+            }
+        }
+    }
+
+    // Keep the tapped line highlighted for a moment, until the seek shows up
+    // in the playhead.
+    if (self.seekHoldUntil > 0.0) {
+        if (now < self.seekHoldUntil && fabs(elapsed - self.seekTargetTime) > 1.5) return;
+        self.seekHoldUntil = 0.0;
+    }
 
     NSInteger index = 0;
     for (NSUInteger i = 0; i < self.lineTimes.count; i++) {
@@ -1914,6 +2248,7 @@ static NSString *SCABLocalLyricsForTrack(NSString *title, NSString *artist) {
         }
     }
     [self highlightLine:index scroll:YES];
+    if ([self isDotsLine:self.currentLine]) [self updateDotsForLine:self.currentLine];
 }
 
 @end

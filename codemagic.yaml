@@ -1,0 +1,55 @@
+# Builds SCAdBlock, the SoundCloud ad blocker tweak dylib, for the SoundCloud 9.3.0 IPA.
+# Start it by hand: Codemagic -> this app -> Start new build -> pick this workflow.
+# No event is defined, so it never starts on a push.
+#
+# Artifact: dist/scadblock.dylib, injected into SoundCloud.app by scripts/patch_ipa.py.
+
+workflows:
+  scadblock-dylib:
+    name: scadblock.dylib
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+
+    environment:
+      xcode: latest
+      vars:
+        THEOS: $CM_BUILD_DIR/theos
+
+    triggering:
+      events: []
+
+    scripts:
+      - name: Say which machine this is
+        script: |
+          set -euo pipefail
+          echo "machine: $(uname -m) $(sw_vers -productVersion)"
+          xcodebuild -version
+
+      - name: Theos
+        script: |
+          set -euo pipefail
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
+
+      - name: Install the tools
+        script: |
+          set -euo pipefail
+          brew install make ldid
+
+      - name: Build the tweak
+        script: |
+          set -euo pipefail
+          export THEOS="$CM_BUILD_DIR/theos"
+          echo "iPhoneOS SDK $(xcrun --sdk iphoneos --show-sdk-version)"
+          gmake -C tweak -j"$(sysctl -n hw.ncpu)"
+          mkdir -p dist
+          if [ -f tweak/.theos/obj/scadblock.dylib ]; then
+            cp tweak/.theos/obj/scadblock.dylib dist/scadblock.dylib
+          else
+            find tweak/.theos -name scadblock.dylib -exec cp {} dist/scadblock.dylib \;
+          fi
+          test -f dist/scadblock.dylib
+          ls -l dist/scadblock.dylib
+          shasum -a 256 dist/scadblock.dylib
+
+    artifacts:
+      - dist/scadblock.dylib

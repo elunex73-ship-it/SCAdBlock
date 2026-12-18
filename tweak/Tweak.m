@@ -151,6 +151,84 @@ static BOOL SCABIsGraphUpsellRequest(NSURLRequest *request) {
     return [bodyString containsString:@"appleUpsellsLegacy"];
 }
 
+// SoundCloud API answers to clean: track lists, feeds, search, track pages, GraphQL.
+// Body streams (uploads) are left alone.
+static BOOL SCABIsAPIRequest(NSURLRequest *request) {
+    NSURL *url = request.URL;
+    NSString *host = url.host.lowercaseString;
+    BOOL isAPIHost =
+        [host isEqualToString:@"api.soundcloud.com"] ||
+        [host isEqualToString:@"api-v2.soundcloud.com"] ||
+        [host isEqualToString:@"api-mobile.soundcloud.com"] ||
+        [host isEqualToString:@"graph.soundcloud.com"];
+    if (!isAPIHost) return NO;
+    if (request.HTTPBodyStream != nil) return NO;
+    return YES;
+}
+
+// Track authorization fields in SoundCloud API and GraphQL answers.
+// Example GraphQL: authorization { monetizable snipped syncable subMidTier subHighTier policy externallyShareable blocked monetizationModel }
+static void SCABCleanTrackFlagsInJSON(id object) {
+    if ([object isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *dictionary = (NSMutableDictionary *)object;
+
+        BOOL looksLikeTrackFlags =
+            dictionary[@"monetizationModel"] != nil ||
+            dictionary[@"externallyShareable"] != nil ||
+            dictionary[@"subHighTier"] != nil ||
+            dictionary[@"subMidTier"] != nil ||
+            dictionary[@"snipped"] != nil ||
+            (dictionary[@"blocked"] != nil && dictionary[@"monetizable"] != nil);
+        if (looksLikeTrackFlags) {
+            for (NSString *key in @[@"blocked", @"snipped", @"monetizable", @"subMidTier", @"subHighTier"]) {
+                id value = dictionary[key];
+                if ([value isKindOfClass:[NSNumber class]]) {
+                    dictionary[key] = @NO;
+                }
+            }
+        }
+
+        for (id key in [dictionary allKeys]) {
+            id value = dictionary[key];
+            if ([value isKindOfClass:[NSDictionary class]] || [value isKindOfClass:[NSArray class]]) {
+                SCABCleanTrackFlagsInJSON(value);
+            }
+        }
+    } else if ([object isKindOfClass:[NSMutableArray class]]) {
+        for (id value in (NSMutableArray *)object) {
+            if ([value isKindOfClass:[NSDictionary class]] || [value isKindOfClass:[NSArray class]]) {
+                SCABCleanTrackFlagsInJSON(value);
+            }
+        }
+    }
+}
+
+static NSData *SCABRewriteAPIResponse(NSData *data) {
+    if (data.length == 0) return data;
+
+    // Quick skip if no track flag keys are in the answer.
+    NSArray<NSString *> *markers = @[@"\"snipped\"", @"\"blocked\"", @"\"subHighTier\"", @"\"subMidTier\"", @"\"monetizable\""];
+    BOOL hasMarker = NO;
+    for (NSString *marker in markers) {
+        NSData *markerData = [marker dataUsingEncoding:NSUTF8StringEncoding];
+        if ([data rangeOfData:markerData options:0 range:NSMakeRange(0, data.length)].location != NSNotFound) {
+            hasMarker = YES;
+            break;
+        }
+    }
+    if (!hasMarker) return data;
+
+    NSError *error = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data
+                                              options:(NSJSONReadingMutableContainers | NSJSONReadingFragmentsAllowed)
+                                                error:&error];
+    if (!json) return data;
+
+    SCABCleanTrackFlagsInJSON(json);
+    NSData *rewritten = [NSJSONSerialization dataWithJSONObject:json options:0 error:&error];
+    return rewritten ?: data;
+}
+
 static NSDictionary *SCABGoPlusPlan(void) {
     return @{
         @"vendor": @"apple",
@@ -236,7 +314,7 @@ static NSData *SCABRewriteGraphQLResponse(NSData *data) {
     if ([NSURLProtocol propertyForKey:@"SCAdBlockHandled" inRequest:request]) return NO;
     if (SCABIsAdBlockEnabled() && SCABIsAdRequest(request)) return YES;
     if (SCABIsFullCatalogueEnabled() &&
-        (SCABIsConfigRequest(request) || SCABIsGraphUpsellRequest(request))) {
+        (SCABIsConfigRequest(request) || SCABIsGraphUpsellRequest(request) || SCABIsAPIRequest(request))) {
         return YES;
     }
     return NO;
@@ -247,8 +325,19 @@ static NSData *SCABRewriteGraphQLResponse(NSData *data) {
 }
 
 - (void)startLoading {
-    if (!SCABIsConfigRequest(self.request) && !SCABIsGraphUpsellRequest(self.request)) {
+    if (SCABIsAdBlockEnabled() && SCABIsAdRequest(self.request)) {
         // Ad request: fail at once. Nothing is loaded from the ad server.
+        [self.client URLProtocol:self didFailWithError:
+            [NSError errorWithDomain:NSURLErrorDomain
+                                code:NSURLErrorCannotConnectToHost
+                            userInfo:nil]];
+        return;
+    }
+
+    BOOL isConfig = SCABIsConfigRequest(self.request);
+    BOOL isGraphUpsell = SCABIsGraphUpsellRequest(self.request);
+    BOOL isAPI = SCABIsAPIRequest(self.request);
+    if (!isConfig && !isGraphUpsell && !isAPI) {
         [self.client URLProtocol:self didFailWithError:
             [NSError errorWithDomain:NSURLErrorDomain
                                 code:NSURLErrorCannotConnectToHost
@@ -280,6 +369,8 @@ static NSData *SCABRewriteGraphQLResponse(NSData *data) {
                     body = SCABRewriteConfigResponse(body);
                 } else if (SCABIsGraphUpsellRequest(innerSelf.request)) {
                     body = SCABRewriteGraphQLResponse(body);
+                } else if (SCABIsAPIRequest(innerSelf.request)) {
+                    body = SCABRewriteAPIResponse(body);
                 }
 
                 // The body is now plain JSON, so drop the old length and encoding headers.
@@ -497,6 +588,45 @@ static void SCABInstallFullCatalogueHooks(void) {
     SCABHookBoolGetterYes("_TtC10SoundCloud19UserFeaturesService", "isNoAudioAdsEnabled");
     SCABHookBoolGetterYes("_TtC10SoundCloud19UserFeaturesService", "isHQAudioFeatureEnabled");
     SCABHookBoolGetterYes("_TtC10SoundCloud19UserFeaturesService", "isOfflineSyncFeatureEnabled");
+
+    // The track data model in SCData (Core Data and the legacy API model) carries the
+    // policy flags the track list, track page and availability logic read. Clear them
+    // at the source too, so a Go+ track is not shown as "Not available".
+    const char *trackClasses[] = {
+        "_CDTrack", "CDTrack",
+        "_CDPlayable", "CDPlayable",
+        "_CDTranscoding", "CDTranscoding",
+        "_MobileApiTrack", "MobileApiTrack",
+        "_MobileApiTranscoding", "MobileApiTranscoding",
+    };
+    const char *trackGetters[] = {
+        "blocked",
+        "snipped",
+        "monetizable",
+        "subMidTier",
+        "subHighTier",
+        "isBlocked",
+        "isSnipped",
+        "isMonetizable",
+        "geoblocked",
+        "isGeoblocked",
+    };
+    const char *trackSetters[] = {
+        "setBlocked:",
+        "setSnipped:",
+        "setMonetizable:",
+        "setSubMidTier:",
+        "setSubHighTier:",
+    };
+    for (size_t c = 0; c < sizeof(trackClasses) / sizeof(trackClasses[0]); c++) {
+        for (size_t g = 0; g < sizeof(trackGetters) / sizeof(trackGetters[0]); g++) {
+            SCABHookBoolGetterNo(trackClasses[c], trackGetters[g]);
+        }
+        for (size_t s = 0; s < sizeof(trackSetters) / sizeof(trackSetters[0]); s++) {
+            SCABHookBoolSetterNo(trackClasses[c], trackSetters[s]);
+        }
+        SCABHookBoolGetterYes(trackClasses[c], "isPlayable");
+    }
 }
 
 #pragma mark - Settings menu

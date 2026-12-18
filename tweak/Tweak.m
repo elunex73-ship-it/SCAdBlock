@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <Security/Security.h>
 #import <objc/runtime.h>
+#import "fishhook/fishhook.h"
 
 // SCAdBlock - SoundCloud ad blocker with a tweak menu.
 //
@@ -603,6 +605,233 @@ static BOOL SCABIsMessagesScreenVisible(UIWindow *window) {
 
 @end
 
+#pragma mark - Sideload fixes
+
+// The app is signed again with a different bundle ID and without SoundCloud's app groups
+// and keychain access group. SoundCloud needs them:
+//  - It opens its database for writing only when its bundle ID is com.soundcloud.TouchApp.
+//    With any other bundle ID it opens a read-only copy and the first launch crashes.
+//  - Its database and settings live in the app group group.com.soundcloud.ios.
+//  - Its login items live in its keychain access group.
+// When the real group is not available, this code redirects it to a folder inside the
+// app's own Library folder and to the keychain group the app can use.
+
+static NSString *const SCABOriginalBundleID = @"com.soundcloud.TouchApp";
+static NSString *const SCABGroupFolder = @"SCABAppGroups";
+static NSString *const SCABGroupMarker = @"/SCABAppGroups/";
+
+#pragma mark App group container
+
+static NSURL *SCABFallbackGroupContainer(NSString *groupIdentifier) {
+    NSURL *library = [[[NSFileManager defaultManager] URLsForDirectory:NSLibraryDirectory
+                                                             inDomains:NSUserDomainMask] firstObject];
+    NSURL *container = [[library URLByAppendingPathComponent:SCABGroupFolder isDirectory:YES]
+        URLByAppendingPathComponent:groupIdentifier isDirectory:YES];
+
+    [[NSFileManager defaultManager] createDirectoryAtURL:container
+                             withIntermediateDirectories:YES
+                                              attributes:nil
+                                                   error:nil];
+    return container;
+}
+
+static NSURL *(*SCABOrigGroupContainerURL)(id, SEL, NSString *);
+
+static NSURL *SCABGroupContainerURL(id self, SEL _cmd, NSString *groupIdentifier) {
+    NSURL *container = SCABOrigGroupContainerURL ? SCABOrigGroupContainerURL(self, _cmd, groupIdentifier) : nil;
+    if (container || groupIdentifier.length == 0) return container;
+    return SCABFallbackGroupContainer(groupIdentifier);
+}
+
+#pragma mark App group user defaults
+
+@interface NSUserDefaults (SCABPrivate)
+- (instancetype)_initWithSuiteName:(NSString *)suiteName container:(NSURL *)container;
+@end
+
+static id (*SCABOrigInitWithSuiteName)(id, SEL, NSString *);
+static id (*SCABOrigInitWithSuiteNameContainer)(id, SEL, NSString *, NSURL *);
+
+static id SCABInitWithSuiteName(id self, SEL _cmd, NSString *suiteName) {
+    if ([suiteName hasPrefix:@"group."]) {
+        NSURL *container = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:suiteName];
+        if (![container.path containsString:SCABGroupMarker]) {
+            return SCABOrigInitWithSuiteName(self, _cmd, suiteName);
+        }
+        return SCABOrigInitWithSuiteName(self, _cmd, [@"scab." stringByAppendingString:suiteName]);
+    }
+    return SCABOrigInitWithSuiteName(self, _cmd, suiteName);
+}
+
+static id SCABInitWithSuiteNameContainer(id self, SEL _cmd, NSString *suiteName, NSURL *container) {
+    if ([container.path containsString:SCABGroupMarker]) {
+        NSString *mapped = [suiteName hasPrefix:@"group."] ? [@"scab." stringByAppendingString:suiteName] : suiteName;
+        return SCABOrigInitWithSuiteNameContainer(self, _cmd, mapped, nil);
+    }
+    return SCABOrigInitWithSuiteNameContainer(self, _cmd, suiteName, container);
+}
+
+#pragma mark Bundle identifier
+
+static NSString *(*SCABOrigBundleIdentifier)(id, SEL);
+
+static NSString *SCABBundleIdentifier(id self, SEL _cmd) {
+    if (self == [NSBundle mainBundle]) return SCABOriginalBundleID;
+    return SCABOrigBundleIdentifier(self, _cmd);
+}
+
+static id (*SCABOrigObjectForInfoDictionaryKey)(id, SEL, NSString *);
+
+static id SCABObjectForInfoDictionaryKey(id self, SEL _cmd, NSString *key) {
+    if (self == [NSBundle mainBundle] && [key isEqualToString:@"CFBundleIdentifier"]) {
+        return SCABOriginalBundleID;
+    }
+    return SCABOrigObjectForInfoDictionaryKey(self, _cmd, key);
+}
+
+static NSDictionary *(*SCABOrigInfoDictionary)(id, SEL);
+
+static NSDictionary *SCABInfoDictionary(id self, SEL _cmd) {
+    NSDictionary *info = SCABOrigInfoDictionary ? SCABOrigInfoDictionary(self, _cmd) : nil;
+    if (self != [NSBundle mainBundle] || [info[@"CFBundleIdentifier"] isEqualToString:SCABOriginalBundleID]) {
+        return info;
+    }
+    NSMutableDictionary *spoofed = [info mutableCopy];
+    spoofed[@"CFBundleIdentifier"] = SCABOriginalBundleID;
+    return spoofed;
+}
+
+static NSBundle *(*SCABOrigBundleWithIdentifier)(id, SEL, NSString *);
+
+static NSBundle *SCABBundleWithIdentifier(id self, SEL _cmd, NSString *identifier) {
+    if ([identifier isEqualToString:SCABOriginalBundleID]) return [NSBundle mainBundle];
+    return SCABOrigBundleWithIdentifier ? SCABOrigBundleWithIdentifier(self, _cmd, identifier) : nil;
+}
+
+static NSURL *(*SCABOrigAppStoreReceiptURL)(id, SEL);
+
+static NSURL *SCABAppStoreReceiptURL(id self, SEL _cmd) {
+    NSURL *url = SCABOrigAppStoreReceiptURL ? SCABOrigAppStoreReceiptURL(self, _cmd) : nil;
+    if ([url.lastPathComponent isEqualToString:@"sandboxReceipt"]) {
+        return [[url URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"receipt"];
+    }
+    return url;
+}
+
+#pragma mark Keychain access group
+
+static NSString *SCABKeychainAccessGroup;
+
+static NSString *SCABResolveKeychainAccessGroup(void) {
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @"SCAdBlock",
+        (__bridge id)kSecAttrAccount: @"SCAdBlockAccessGroupProbe",
+        (__bridge id)kSecReturnAttributes: @YES
+    };
+
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status == errSecItemNotFound) {
+        status = SecItemAdd((__bridge CFDictionaryRef)query, &result);
+    }
+
+    if (status != errSecSuccess || !result) {
+        return nil;
+    }
+
+    NSDictionary *attributes = (__bridge_transfer NSDictionary *)result;
+    return attributes[(__bridge id)kSecAttrAccessGroup];
+}
+
+static NSString *SCABGroupTag(NSString *group) {
+    return [@"scab:" stringByAppendingString:group];
+}
+
+static BOOL SCABShouldRemapGroup(NSString *group) {
+    return group && ![group isEqualToString:SCABKeychainAccessGroup] && ![group isEqualToString:@"com.apple.token"];
+}
+
+static NSDictionary *SCABRemapAccessGroup(CFDictionaryRef query) {
+    if (!query || !CFDictionaryContainsKey(query, kSecAttrAccessGroup)) return nil;
+
+    NSMutableDictionary *mutableQuery = [(__bridge NSDictionary *)query mutableCopy];
+    NSString *group = mutableQuery[(__bridge id)kSecAttrAccessGroup];
+    if (!SCABShouldRemapGroup(group)) return nil;
+
+    if (SCABKeychainAccessGroup) {
+        mutableQuery[(__bridge id)kSecAttrAccessGroup] = SCABKeychainAccessGroup;
+    } else {
+        [mutableQuery removeObjectForKey:(__bridge id)kSecAttrAccessGroup];
+    }
+
+    // Only password items have a description attribute (keys and certificates do not)
+    id itemClass = mutableQuery[(__bridge id)kSecClass];
+    if ([itemClass isEqual:(__bridge id)kSecClassGenericPassword] ||
+        [itemClass isEqual:(__bridge id)kSecClassInternetPassword]) {
+        mutableQuery[(__bridge id)kSecAttrDescription] = SCABGroupTag(group);
+    }
+
+    return mutableQuery;
+}
+
+static OSStatus (*SCABOrigSecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
+static OSStatus (*SCABOrigSecItemAdd)(CFDictionaryRef, CFTypeRef *);
+static OSStatus (*SCABOrigSecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
+static OSStatus (*SCABOrigSecItemDelete)(CFDictionaryRef);
+
+// An item with the same service and account may already exist without our group tag
+// (left by another sideloaded copy of the app). Take that item over.
+static OSStatus SCABReplaceUntaggedDuplicate(NSDictionary *item) {
+    NSArray *primaryKeys = @[
+        (__bridge id)kSecClass, (__bridge id)kSecAttrService, (__bridge id)kSecAttrAccount,
+        (__bridge id)kSecAttrServer, (__bridge id)kSecAttrProtocol, (__bridge id)kSecAttrPort,
+        (__bridge id)kSecAttrPath, (__bridge id)kSecAttrAccessGroup, (__bridge id)kSecAttrSynchronizable
+    ];
+
+    NSMutableDictionary *query = [NSMutableDictionary dictionary];
+    NSMutableDictionary *update = [NSMutableDictionary dictionary];
+    for (id key in item) {
+        if ([primaryKeys containsObject:key]) {
+            query[key] = item[key];
+        } else if (![key hasPrefix:@"r_"] && ![key hasPrefix:@"m_"] && ![key hasPrefix:@"u_"]) {
+            update[key] = item[key];
+        }
+    }
+
+    return SCABOrigSecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)update);
+}
+
+static OSStatus SCABSecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+    NSDictionary *remapped = SCABRemapAccessGroup(attributes);
+    OSStatus status = SCABOrigSecItemAdd(remapped ? (__bridge CFDictionaryRef)remapped : attributes, result);
+
+    if (status == errSecDuplicateItem && remapped[(__bridge id)kSecAttrDescription]) {
+        status = SCABReplaceUntaggedDuplicate(remapped);
+        if (result) *result = NULL;
+    }
+    return status;
+}
+
+static OSStatus SCABSecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    NSDictionary *remapped = SCABRemapAccessGroup(query);
+    return SCABOrigSecItemCopyMatching(remapped ? (__bridge CFDictionaryRef)remapped : query, result);
+}
+
+static OSStatus SCABSecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+    NSDictionary *remappedQuery = SCABRemapAccessGroup(query);
+    NSDictionary *remappedAttributes = SCABRemapAccessGroup(attributesToUpdate);
+
+    return SCABOrigSecItemUpdate(
+        remappedQuery ? (__bridge CFDictionaryRef)remappedQuery : query,
+        remappedAttributes ? (__bridge CFDictionaryRef)remappedAttributes : attributesToUpdate);
+}
+
+static OSStatus SCABSecItemDelete(CFDictionaryRef query) {
+    NSDictionary *remapped = SCABRemapAccessGroup(query);
+    return SCABOrigSecItemDelete(remapped ? (__bridge CFDictionaryRef)remapped : query);
+}
+
 #pragma mark - Window hooks
 
 static void (*SCABOrigMakeKeyAndVisible)(id, SEL);
@@ -633,6 +862,58 @@ static void SCABSwizzle(Class cls, SEL selector, IMP replacement, IMP *originalO
 
 __attribute__((constructor)) static void SCAdBlockInit(void) {
     @autoreleasepool {
+        // --- sideload fixes (run first) ---
+
+        // App group containers and app group user defaults.
+        SCABSwizzle([NSFileManager class],
+                    @selector(containerURLForSecurityApplicationGroupIdentifier:),
+                    (IMP)SCABGroupContainerURL,
+                    (IMP *)&SCABOrigGroupContainerURL);
+        SCABSwizzle([NSUserDefaults class],
+                    @selector(initWithSuiteName:),
+                    (IMP)SCABInitWithSuiteName,
+                    (IMP *)&SCABOrigInitWithSuiteName);
+        if (class_getInstanceMethod([NSUserDefaults class], @selector(_initWithSuiteName:container:))) {
+            SCABSwizzle([NSUserDefaults class],
+                        @selector(_initWithSuiteName:container:),
+                        (IMP)SCABInitWithSuiteNameContainer,
+                        (IMP *)&SCABOrigInitWithSuiteNameContainer);
+        }
+
+        // The app's code must see its real bundle ID.
+        SCABSwizzle([NSBundle class],
+                    @selector(bundleIdentifier),
+                    (IMP)SCABBundleIdentifier,
+                    (IMP *)&SCABOrigBundleIdentifier);
+        SCABSwizzle([NSBundle class],
+                    @selector(objectForInfoDictionaryKey:),
+                    (IMP)SCABObjectForInfoDictionaryKey,
+                    (IMP *)&SCABOrigObjectForInfoDictionaryKey);
+        SCABSwizzle([NSBundle class],
+                    @selector(infoDictionary),
+                    (IMP)SCABInfoDictionary,
+                    (IMP *)&SCABOrigInfoDictionary);
+        if (class_getClassMethod([NSBundle class], @selector(bundleWithIdentifier:))) {
+            SCABSwizzle(object_getClass([NSBundle class]),
+                        @selector(bundleWithIdentifier:),
+                        (IMP)SCABBundleWithIdentifier,
+                        (IMP *)&SCABOrigBundleWithIdentifier);
+        }
+        SCABSwizzle([NSBundle class],
+                    @selector(appStoreReceiptURL),
+                    (IMP)SCABAppStoreReceiptURL,
+                    (IMP *)&SCABOrigAppStoreReceiptURL);
+
+        // Keychain: move items to the access group this signature can use.
+        SCABKeychainAccessGroup = SCABResolveKeychainAccessGroup();
+        struct rebinding keychainRebindings[4] = {
+            {"SecItemAdd", (void *)SCABSecItemAdd, (void **)&SCABOrigSecItemAdd},
+            {"SecItemCopyMatching", (void *)SCABSecItemCopyMatching, (void **)&SCABOrigSecItemCopyMatching},
+            {"SecItemUpdate", (void *)SCABSecItemUpdate, (void **)&SCABOrigSecItemUpdate},
+            {"SecItemDelete", (void *)SCABSecItemDelete, (void **)&SCABOrigSecItemDelete},
+        };
+        rebind_symbols(keychainRebindings, 4);
+
         // --- ad blocking ---
         [NSURLProtocol registerClass:[SCAdBlockProtocol class]];
 
